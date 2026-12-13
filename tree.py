@@ -1,0 +1,1556 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""tree.py —— Memory Anywhere 轻量指针记忆树核心引擎（纯 Python 标准库，跨客户端通用）。
+
+核心设计:
+  - 一棵无限深度的树承载全部功能: 对话记忆 / 任务待办(todo/doing) / 知识沉淀 / 外部参照;
+  - 树只存「关键词 + 一句话摘要 + 文件/URL 链接(refs)」, 正文放 work/ 或项目目录;
+  - 树位置只表达「主题归属」; 重要性(score)只决定排序与热榜, 不物理搬家;
+  - 三区检索: 核心主枝(元数据→正文兜底) + 联想扩散(虫洞/共现两跳) + 冷枝(相关但冷 + 随机灵感);
+  - 联想自动生长: add 时自动连跨枝近邻, close 时同轮共用节点自动共现连线; 整理交给 tidy.py。
+
+常用命令:
+  python tree.py view [--depth 3]
+  python tree.py query "主题词,反面词,跨界词" [--core 5] [--cross 2] [--cold 2]
+  python tree.py add --parent auto --title "标题" --kw "词1,词2" --summary "一句摘要" --ref "work/a.md"
+  python tree.py update n-0001 --status done --add-ref "work/b.md"
+  python tree.py show n-0001
+  python tree.py --self-check
+"""
+import argparse
+import contextlib
+import datetime
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import time
+
+_THREAD_LOCK = threading.RLock()
+_LOCK_DEPTH = {}
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_ROOT = os.environ.get("MEMORY_ANYWHERE_ROOT") or os.environ.get("GEN5_ROOT") or HERE
+VALID_LANGS = ("auto", "zh", "en")
+DEFAULT_LANG = (os.environ.get("MEMORY_ANYWHERE_LANG") or "auto").strip().lower()
+if DEFAULT_LANG not in VALID_LANGS:
+    DEFAULT_LANG = "auto"
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+
+
+def detect_text_lang(text):
+    """根据文本内容检测语言：含中文字符返回 'zh'，含拉丁字母且无中文返回 'en'，否则 ''。"""
+    if not text:
+        return ""
+    if _CJK_RE.search(text):
+        return "zh"
+    if _LATIN_RE.search(text):
+        return "en"
+    return ""
+
+
+def locale_lang():
+    for k in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        v = (os.environ.get(k) or "").strip().lower()
+        if v:
+            return "zh" if v.startswith("zh") else "en"
+    try:
+        import locale
+        loc = (locale.getlocale()[0] or "").lower()
+        if loc.startswith("zh") or "chinese" in loc:
+            return "zh"
+    except Exception:
+        pass
+    return "en"
+
+
+def resolve_lang(lang=None, text="", data=None, fallback=""):
+    """解析输出语言：显式 zh/en 优先；auto 跟随本次对话文本，次选会话回退/树内容/系统 locale。"""
+    pref = (lang or DEFAULT_LANG or "auto").strip().lower()
+    if pref in ("zh", "en"):
+        return pref
+    d = detect_text_lang(text)
+    if d:
+        return d
+    if fallback in ("zh", "en"):
+        return fallback
+    if isinstance(data, dict):
+        nodes = data.get("nodes") or {}
+        root_id = data.get("root", "root")
+        sample = " ".join(
+            (n.get("title") or "") + " " + (n.get("summary") or "")
+            for nid, n in list(nodes.items())[:12] if nid != root_id
+        )
+        d = detect_text_lang(sample)
+        if d:
+            return d
+    return locale_lang()
+
+
+def tr(lang, zh, en):
+    return zh if lang == "zh" else en
+
+VALID_STATUS = ("todo", "doing", "done", "note", "archived")
+VALID_ORIGIN = ("self", "external", "human")
+SUMMARY_SOFT_LIMIT = 200
+SUMMARY_HARD_LIMIT = 300        # 「补充」追加后超过此长度: 旧摘要溢出到 work/notes/<id>.md, 摘要只留本次补充
+KW_SOFT_LIMIT = 12              # 单节点关键词软上限(超出提醒用 --set-kw 精简)
+DUP_WARN_JACCARD = 0.45         # add 时与现有节点词袋重合达此值即软预警
+WIDE_BRANCH_LIMIT = 12          # 单个父节点直接子节点数达到即提示整理
+TIDY_NEW_NODES = 30             # 距上次整理新增节点数达到即提示整理
+CORE_MIN = 1.5                  # 进入核心区的最低匹配分(低于此为「弱相关」, 供冷枝打捞)
+STRONG_HIT = 3.0                # 某角度最佳匹配低于此值 → 触发正文兜底
+MANUAL_LINK_W = 3.0             # 手工虫洞的等效联想权重
+ASSOC_CAP = 10.0
+AUTO_ASSOC_K = 2                # add 时自动连接的跨枝近邻数
+AUTO_ASSOC_W = 0.75             # 自动跨枝联想初始权重(低于真实共现 1.0 与手工虫洞 3.0)
+BODY_EXTS = (".md", ".txt", ".py", ".gd", ".json", ".jsonl", ".yaml", ".yml", ".csv", ".cfg", ".ini")
+BODY_MAX_BYTES = 512 * 1024
+HEAT_W = 0.15                   # 热分对检索排序的加成系数(×min(score,20))
+LEAF_SIBLING_DEPTH = 3          # 自动挂载: 最相近节点是此深度及以下的叶子时, 改挂为它的兄弟
+MAX_PARENT_DEPTH = 3            # 自动挂载点的最大深度(root 子节点深度=1)
+PARENT_HEAD_W = 0.6             # 自动挂载: 标题/关键词 2-gram 重合权重
+PARENT_BODY_W = 0.1             # 自动挂载: 摘要 2-gram 重合权重(弱)
+PARENT_HINT_BONUS = 3.0         # 自动挂载: 本步 -u 节点及其祖先加分
+PARENT_MIN = 3.0                # 自动挂载最低分, 不足则挂 root 新开主题
+
+
+def now_iso():
+    return datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def today_str():
+    return datetime.date.today().isoformat()
+
+
+def paths(root=None):
+    r = os.path.abspath(os.path.expanduser(root or DEFAULT_ROOT))
+    mem = os.path.join(r, "memory")
+    return {
+        "root": r,
+        "mem": mem,
+        "work": os.path.join(r, "work"),
+        "tree": os.path.join(mem, "tree.json"),
+        "md": os.path.join(mem, "TREE.md"),
+        "events": os.path.join(mem, "events.jsonl"),
+    }
+
+
+def make_empty_tree():
+    ts = today_str()
+    return {
+        "version": 1,
+        "round": 0,
+        "next_id": 1,
+        "root": "root",
+        "nodes": {
+            "root": {
+                "id": "root",
+                "parent": None,
+                "title": "Memory Tree Root",
+                "keywords": ["root"],
+                "summary": "所有对话、任务、知识与外部输入的统一记忆树入口",
+                "refs": [],
+                "links": [],
+                "status": "note",
+                "origin": "human",
+                "pin": True,
+                "score": 0,
+                "seen": 0,
+                "used": 0,
+                "expires_when": "",
+                "created": ts,
+                "updated": ts,
+                "last_used": "",
+                "last_round": 0,
+            }
+        },
+    }
+
+
+def mk_temp_dir(prefix="memanywhere_"):
+    """创建临时目录：Windows 用默认可继承权限，避免受限令牌沙箱（如 DSH）建子目录报 WinError 5。"""
+    if os.name != "nt":
+        return tempfile.mkdtemp(prefix=prefix)
+    import secrets
+    base = tempfile.gettempdir()
+    for _ in range(32):
+        d = os.path.join(base, prefix + secrets.token_hex(6))
+        try:
+            os.mkdir(d, 0o777)
+            return d
+        except FileExistsError:
+            continue
+    raise FileExistsError("无法创建唯一临时目录: %s" % base)
+
+
+def load_tree(root=None, readonly=False):
+    p = paths(root)
+    try:
+        with tree_lock(root):
+            if not os.path.isfile(p["tree"]):
+                if readonly:
+                    return make_empty_tree()
+                data = make_empty_tree()
+                save_tree(data, root=root)
+                return data
+            with io.open(p["tree"], "r", encoding="utf-8") as f:
+                return json.load(f)
+    except PermissionError:
+        if not readonly:
+            raise
+        if not os.path.isfile(p["tree"]):
+            return make_empty_tree()
+        with io.open(p["tree"], "r", encoding="utf-8") as f:
+            return json.load(f)
+
+
+@contextlib.contextmanager
+def tree_lock(root=None, timeout=5.0):
+    """跨平台可重入文件锁(msvcrt/fcntl)+线程锁，保护所有读写路径，防多会话/子代理并发冲突。"""
+    p = paths(root)
+    os.makedirs(p["mem"], exist_ok=True)
+    lpath = os.path.join(p["mem"], ".lock")
+    key = os.path.normcase(os.path.abspath(lpath))
+    with _THREAD_LOCK:
+        if _LOCK_DEPTH.get(key, 0) > 0:
+            _LOCK_DEPTH[key] += 1
+            try:
+                yield
+            finally:
+                _LOCK_DEPTH[key] -= 1
+            return
+        f = io.open(lpath, "a+b")
+        locked = False
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        f.seek(0)
+                        if f.tell() == 0 and os.path.getsize(lpath) == 0:
+                            f.write(b"0")
+                            f.flush()
+                        f.seek(0)
+                        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("获取记忆树锁超时: %s" % lpath)
+                    time.sleep(0.02)
+            _LOCK_DEPTH[key] = 1
+            yield
+        finally:
+            if locked:
+                _LOCK_DEPTH[key] = 0
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        f.seek(0)
+                        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            f.close()
+
+
+def save_tree(data, root=None, rebuild_md=True):
+    p = paths(root)
+    os.makedirs(p["mem"], exist_ok=True)
+    tmp = "%s.tmp.%d.%d" % (p["tree"], os.getpid(), threading.get_ident())
+    with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    try:
+        for i in range(4):
+            try:
+                os.replace(tmp, p["tree"])
+                break
+            except PermissionError:
+                if i == 3:
+                    raise
+                time.sleep(0.02)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    if rebuild_md:
+        render_markdown(data, root=root)
+
+
+def log_event(ev, root=None):
+    p = paths(root)
+    os.makedirs(p["mem"], exist_ok=True)
+    row = {"ts": now_iso()}
+    row.update(ev)
+    with io.open(p["events"], "a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def read_events(root=None):
+    p = paths(root)
+    if not os.path.isfile(p["events"]):
+        return []
+    out = []
+    with io.open(p["events"], "r", encoding="utf-8", errors="replace") as f:
+        for ln in f:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                out.append(json.loads(ln))
+            except ValueError:
+                continue
+    return out
+
+
+# ---------- 树结构辅助 ----------
+def children_map(data):
+    nodes = data.get("nodes", {})
+    cmap = {nid: [] for nid in nodes}
+    for nid, n in nodes.items():
+        par = n.get("parent")
+        if par is not None and par in cmap:
+            cmap[par].append(nid)
+    for pid in cmap:
+        cmap[pid].sort(
+            key=lambda x: (
+                0 if nodes[x].get("pin") else 1,
+                -int(nodes[x].get("score", 0)),
+                x,
+            )
+        )
+    return cmap
+
+
+def ancestors(data, nid):
+    """返回从当前节点到 root 的祖先链（不含自身，含 root）。"""
+    nodes = data.get("nodes", {})
+    chain = []
+    seen = {nid}
+    cur = (nodes.get(nid) or {}).get("parent")
+    while cur and cur in nodes and cur not in seen:
+        chain.append(cur)
+        seen.add(cur)
+        cur = nodes[cur].get("parent")
+    return chain
+
+
+def depth_of(data, nid):
+    return len(ancestors(data, nid))
+
+
+def top_branch(data, nid):
+    """返回该节点所属的一级主干 id（root 下的直接子节点）。"""
+    root_id = data.get("root", "root")
+    if nid == root_id:
+        return root_id
+    chain = [nid] + ancestors(data, nid)
+    if len(chain) >= 2 and chain[-1] == root_id:
+        return chain[-2]
+    return nid
+
+
+def path_str(data, nid):
+    nodes = data.get("nodes", {})
+    chain = list(reversed(ancestors(data, nid))) + [nid]
+    titles = [nodes[x]["title"] for x in chain if x in nodes and x != data.get("root", "root")]
+    return " > ".join(titles) or "root"
+
+
+def parse_list(raw):
+    if not raw:
+        return []
+    parts = re.split(r"[,，、|;；]+", str(raw))
+    out, seen = [], set()
+    for x in parts:
+        x = x.strip()
+        if x and x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
+
+
+def parse_query(raw):
+    """检索词解析: 逗号类分隔之外再按空白切分(实测约 1/3 查询是 'docker build timeout cache' 这种空格句)。"""
+    return parse_list(re.sub(r"\s+", ",", str(raw or "").strip()))
+
+
+_STOP_EN = {
+    "the", "and", "for", "with", "from", "that", "this", "not", "use", "run", "all", "new", "fix", "add",
+    "are", "was", "were", "been", "being", "have", "has", "had", "does", "did", "will", "would", "could",
+    "should", "can", "may", "might", "must", "into", "onto", "over", "under", "about", "after", "before",
+    "when", "where", "what", "which", "who", "how", "why", "only", "also", "just", "more", "most", "some",
+    "such", "than", "then", "them", "they", "their", "there", "these", "those", "your", "our", "its", "out",
+    "but", "via", "per", "set", "get", "see", "try", "make", "using", "used", "need", "needs",
+}
+_STOP_ZH = set("的了是在和与或把被")
+_RE_ALNUM = re.compile(r"[a-z0-9_\-]{2,}")
+_RE_CJK = re.compile(r"[\u4e00-\u9fff]")
+
+
+def extract_keywords(title, summary="", max_k=8):
+    """从标题与摘要自动提取 4~8 个核心关键词(供 step.py 免手动填 --kw)。"""
+    text = "%s %s" % (title or "", summary or "")
+    out, seen = [], set()
+
+    def push(w):
+        w = w.strip(" -_.")
+        lw = w.lower()
+        if not w or lw in seen or lw in _STOP_EN:
+            return
+        if len(w) < 2 or len(w) > 24:
+            return
+        seen.add(lw)
+        out.append(w)
+
+    # 1) 英文/数字技术词（如 Godot, class_name, --import, Python3.12）
+    for m in re.findall(r"[A-Za-z][A-Za-z0-9_\-\.]{1,23}", text):
+        push(m)
+    # 2) 中文连续短语（仅按纯虚词切分，标题优先）
+    for src in (title or "", summary or ""):
+        for seg in re.findall(r"[\u4e00-\u9fff]{2,}", src):
+            parts = [p for p in re.split(r"[%s]+" % "".join(_STOP_ZH), seg) if len(p) >= 2]
+            for p in parts:
+                push(p[:6])
+                if len(out) >= max_k:
+                    return out[:max_k]
+    if not out and title:
+        push(re.sub(r"\s+", "", title)[:12])
+    return out[:max_k]
+
+
+def tokenize(text):
+    text = (text or "").lower()
+    toks = set(_RE_ALNUM.findall(text))
+    cjk = "".join(_RE_CJK.findall(text))
+    for i in range(len(cjk) - 1):
+        toks.add(cjk[i : i + 2])
+    if len(cjk) == 1:
+        toks.add(cjk)
+    return toks
+
+
+def wide_branches(data, wide_limit=WIDE_BRANCH_LIMIT):
+    """返回过宽分支列表 [(父id, 活跃子节点数)]。"""
+    nodes = data.get("nodes", {})
+    cmap = children_map(data)
+    wides = []
+    for pid, kids in cmap.items():
+        active_kids = [k for k in kids if nodes[k].get("status") != "archived"]
+        if len(active_kids) >= wide_limit:
+            wides.append((pid, len(active_kids)))
+    wides.sort(key=lambda x: -x[1])
+    return wides
+
+
+def tidy_hint(data, lang="auto"):
+    """满足整理条件时返回一行提示, 否则返回空串(只提示, 不拦截)。"""
+    lg = resolve_lang(lang, data=data)
+    new_since = int(data.get("next_id", 1)) - int(data.get("tidy_next_id", 1))
+    wides = wide_branches(data)
+    why = []
+    if new_since >= TIDY_NEW_NODES:
+        why.append(tr(lg, "距上次整理新增 %d 个节点" % new_since, "%d new nodes since last tidy" % new_since))
+    if wides:
+        why.append(tr(lg, "%d 个宽枝(如 `%s` 有 %d 子)" % (len(wides), wides[0][0], wides[0][1]),
+                      "%d wide branch(es) (e.g. `%s` has %d children)" % (len(wides), wides[0][0], wides[0][1])))
+    if not why:
+        return ""
+    if lg == "zh":
+        return "🌿 [建议整理] %s → 找空档另开一个整理任务跑 `python tidy.py`（日常任务无需处理）" % "，".join(why)
+    return "🌿 [Tidy Suggested] %s -> run `python step.py --tidy` in a separate session (skip during normal work)" % ", ".join(why)
+
+
+# ---------- 联想图 ----------
+def add_assoc(nodes, a, b, w, cap=ASSOC_CAP):
+    """双向累加共现/近邻联想权重。"""
+    if a == b or a not in nodes or b not in nodes:
+        return
+    for x, y in ((a, b), (b, a)):
+        asc = nodes[x].setdefault("assoc", {})
+        asc[y] = round(min(cap, float(asc.get(y, 0.0)) + w), 3)
+
+
+def build_graph(data, include_archived=False):
+    """邻接表 {id: {邻居id: 权重}}: 手工虫洞(双向, 固定权重) + 自动联想 assoc。"""
+    nodes = data.get("nodes", {})
+    root_id = data.get("root", "root")
+
+    def ok(x):
+        return x in nodes and x != root_id and (include_archived or nodes[x].get("status") != "archived")
+
+    g = {nid: {} for nid in nodes if ok(nid)}
+    for nid, n in nodes.items():
+        if not ok(nid):
+            continue
+        for lk in n.get("links") or []:
+            if ok(lk) and lk != nid:
+                g[nid][lk] = max(g[nid].get(lk, 0.0), MANUAL_LINK_W)
+                g[lk][nid] = max(g[lk].get(nid, 0.0), MANUAL_LINK_W)
+        for other, w in (n.get("assoc") or {}).items():
+            if ok(other) and other != nid:
+                g[nid][other] = max(g[nid].get(other, 0.0), float(w))
+    return g
+
+
+def node_tokens(n):
+    return tokenize((n.get("title") or "") + " " + " ".join(n.get("keywords") or []) + " " + (n.get("summary") or ""))
+
+
+def _head_tokens(n):
+    return tokenize((n.get("title") or "") + " " + " ".join(n.get("keywords") or []))
+
+
+def auto_associate(data, nid, k=AUTO_ASSOC_K):
+    """新节点自动连接其他主干上最相近的 k 个节点(基于标题/关键词+低频过滤，防正文泛词误连)。"""
+    nodes = data["nodes"]
+    root_id = data["root"]
+    me = nodes[nid]
+    my_br = top_branch(data, nid)
+    my_kws = {x.lower() for x in (me.get("keywords") or []) if len(x.strip()) >= 2}
+    my_ht = _head_tokens(me)
+    anc = set(ancestors(data, nid))
+    active = [o for oid, o in nodes.items() if oid != root_id and o.get("status") != "archived"]
+    ht_map = {o["id"]: _head_tokens(o) for o in active}
+    df = {}
+    for ht in ht_map.values():
+        for tok in ht:
+            df[tok] = df.get(tok, 0) + 1
+    max_df = max(6, int(len(active) * 0.30))
+
+    cands = []
+    for o in active:
+        oid = o["id"]
+        if oid == nid or oid in anc or top_branch(data, oid) == my_br:
+            continue
+        o_kws = {x.lower() for x in (o.get("keywords") or []) if len(x.strip()) >= 2}
+        shared_kw = my_kws & o_kws
+        o_ht = ht_map[oid]
+        shared_ht = {t for t in (my_ht & o_ht) if df.get(t, 0) <= max_df}
+        jacc = len(shared_ht) / float(len(my_ht | o_ht) or 1)
+        if shared_kw:
+            sc = len(shared_kw) * 3.0 + len(shared_ht) * 0.5
+        elif len(shared_ht) >= 3 and jacc >= 0.12:
+            sc = len(shared_ht) * 0.8 + jacc * 4.0
+        else:
+            continue
+        if sc >= 3.0:
+            cands.append((sc, oid))
+    cands.sort(key=lambda x: (-x[0], x[1]))
+    picked = [oid for _, oid in cands[:k]]
+    for oid in picked:
+        add_assoc(nodes, nid, oid, AUTO_ASSOC_W)
+    return picked
+
+
+# ---------- Markdown 树冠可视化 ----------
+def render_markdown(data, root=None):
+    p = paths(root)
+    nodes = data.get("nodes", {})
+    root_id = data.get("root", "root")
+    cmap = children_map(data)
+    lines = [
+        "# Memory Anywhere 记忆树视图（自动生成，勿手改）",
+        "",
+        "> 轮次: %d | 节点数: %d | 排序: 越重要(热分越高)越靠前、越靠近根"
+        % (int(data.get("round", 0)), max(0, len(nodes) - 1)),
+        "",
+    ]
+
+    def emit(nid, indent):
+        n = nodes[nid]
+        if n.get("status") == "archived":
+            return
+        badges = []
+        if n.get("pin"):
+            badges.append("PIN")
+        st = n.get("status", "note")
+        if st in ("todo", "doing"):
+            badges.append(st.upper())
+        if n.get("origin") == "external":
+            badges.append("EXT")
+        elif n.get("origin") == "human":
+            badges.append("HUMAN")
+        btxt = ("[%s] " % "|".join(badges)) if badges else ""
+        kws = ", ".join(n.get("keywords") or [])
+        refs = " ".join("`%s`" % r for r in (n.get("refs") or [])[:3])
+        links = (" ↔ " + ",".join(n.get("links") or [])) if n.get("links") else ""
+        asc = sorted((n.get("assoc") or {}).items(), key=lambda kv: -float(kv[1]))[:3]
+        if asc:
+            links += " ~ " + ",".join("%s(%.1f)" % (k, float(v)) for k, v in asc)
+        lines.append(
+            "%s- %s**%s** (`%s`, 热:%d, 用:%d) %s%s"
+            % ("  " * indent, btxt, n["title"], nid, int(n.get("score", 0)), int(n.get("used", 0)),
+               ("〔%s〕" % kws) if kws else "", links)
+        )
+        if n.get("summary"):
+            lines.append("%s  - 摘要: %s" % ("  " * indent, n["summary"]))
+        if refs:
+            lines.append("%s  - 链接: %s" % ("  " * indent, refs))
+        for cid in cmap.get(nid, []):
+            emit(cid, indent + 1)
+
+    for cid in cmap.get(root_id, []):
+        emit(cid, 0)
+    if not cmap.get(root_id):
+        lines.append("- （空树：完成首个任务后用 `python tree.py add ...` 挂载）")
+
+    os.makedirs(p["mem"], exist_ok=True)
+    with io.open(p["md"], "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+# ---------- 自动推荐挂载点 ----------
+def suggest_parent(data, title, keywords, summary, hint_ids=()):
+    """自动挂载点: 标题+关键词为主、摘要弱加权(长摘要碎片会把所有新节点吸到早期大节点下);
+    本步 -u 用到的节点及其祖先是最强上下文信号, 额外加分。"""
+    nodes = data.get("nodes", {})
+    root_id = data.get("root", "root")
+    q_head = tokenize(title + " " + " ".join(keywords))
+    q_all = q_head | tokenize(summary)
+    kw_set = {k.lower() for k in keywords}
+    near = set()
+    for h in hint_ids or ():
+        if h in nodes and h != root_id:
+            near.add(h)
+            near.update(ancestors(data, h))
+    best_id, best_score = root_id, 0.0
+    for nid, n in nodes.items():
+        if nid == root_id or n.get("status") == "archived":
+            continue
+        n_kws = {k.lower() for k in (n.get("keywords") or [])}
+        n_head = tokenize(n.get("title", "") + " " + " ".join(n_kws))
+        sc = (len(kw_set & n_kws) * 3.0 + len(q_head & n_head) * PARENT_HEAD_W
+              + len(q_all & tokenize(n.get("summary", ""))) * PARENT_BODY_W)
+        if nid in near:
+            sc += PARENT_HINT_BONUS
+        if sc > best_score:
+            best_score, best_id = sc, nid
+    if best_score < PARENT_MIN:
+        return root_id
+    # 防链表化: 最相近节点常是同会话上一条叶子, 直接挂它会一路串成 8 层深链(实测);
+    # 深层叶子改挂为兄弟, 且自动挂载点不超过 MAX_PARENT_DEPTH, 更深结构留给 tidy group。
+    has_kids = any(x.get("parent") == best_id and x.get("status") != "archived" for x in nodes.values())
+    if not has_kids and depth_of(data, best_id) >= LEAF_SIBLING_DEPTH:
+        best_id = nodes[best_id].get("parent") or root_id
+    while best_id != root_id and depth_of(data, best_id) > MAX_PARENT_DEPTH:
+        best_id = nodes[best_id].get("parent") or root_id
+    return best_id
+
+
+# ---------- 命令实现 ----------
+def cmd_init(a):
+    with tree_lock(a.root):
+        p = paths(a.root)
+        os.makedirs(p["work"], exist_ok=True)
+        if os.path.isfile(p["tree"]):
+            data = load_tree(a.root)
+            lg = resolve_lang(getattr(a, "lang", None), data=data)
+            render_markdown(data, a.root)
+            print(tr(lg, "已存在记忆树: %s (节点 %d)", "Memory tree already exists: %s (nodes %d)") % (p["tree"], len(data["nodes"]) - 1))
+            return 0
+        data = make_empty_tree()
+        lg = resolve_lang(getattr(a, "lang", None))
+        save_tree(data, a.root)
+        print(tr(lg, "初始化完成: %s", "Initialized: %s") % p["tree"])
+        return 0
+
+
+def cmd_view(a):
+    data = load_tree(a.root, readonly=True)
+    lg = resolve_lang(getattr(a, "lang", None), data=data)
+    nodes = data["nodes"]
+    root_id = data["root"]
+    cmap = children_map(data)
+    total = len(nodes) - 1
+    out = [
+        tr(lg, "# Memory Anywhere 树冠工作台 (轮次 %d | 节点 %d)",
+           "# Memory Anywhere Canopy Dashboard (round %d | nodes %d)") % (int(data.get("round", 0)), total),
+        "",
+    ]
+
+    # 活跃待办
+    active_tasks = [
+        n for nid, n in nodes.items()
+        if nid != root_id and n.get("status") in ("doing", "todo")
+    ]
+    active_tasks.sort(key=lambda n: (0 if n["status"] == "doing" else 1, -int(n.get("score", 0)), n["id"]))
+    if active_tasks:
+        out.append(tr(lg, "## 当前待办 (%d)", "## Active TODOs (%d)") % len(active_tasks))
+        for n in active_tasks[:8]:
+            out.append(tr(lg, "- [%s] `%s` (热:%d) %s — %s", "- [%s] `%s` (score:%d) %s — %s") % (
+                n["status"].upper(), n["id"], int(n.get("score", 0)), n["title"], n.get("summary", "")[:80]
+            ))
+        out.append("")
+
+    # 树冠（按深度展开）
+    out.append(tr(lg, "## 记忆树冠 (展开至 %d 层，高热优先)", "## Canopy (depth %d, hottest first)") % a.depth)
+    if not cmap.get(root_id):
+        out.append(tr(lg, "- (空树: 干完任务用 `python tree.py add --parent auto --title ... --kw ... --summary ... --ref ...`)",
+                      "- (empty tree: commit lessons with `python step.py -n \"Title: takeaway\" -r \"path\"`)"))
+    else:
+        def walk(nid, d):
+            if d > a.depth:
+                return
+            n = nodes[nid]
+            if n.get("status") == "archived":
+                return
+            tag = "[EXT]" if n.get("origin") == "external" else ("[PIN]" if n.get("pin") else "")
+            kids = [c for c in cmap.get(nid, []) if nodes[c].get("status") != "archived"]
+            more = (tr(lg, " (+%d子)", " (+%d kids)") % len(kids)) if (d == a.depth and kids) else ""
+            out.append(tr(lg, "%s- %s`%s` (热:%d) **%s** | %s%s", "%s- %s`%s` (score:%d) **%s** | %s%s") % (
+                "  " * (d - 1), tag, nid, int(n.get("score", 0)), n["title"],
+                (n.get("summary") or "")[:72], more
+            ))
+            if d < a.depth:
+                for cid in kids:
+                    walk(cid, d + 1)
+
+        for cid in cmap.get(root_id, []):
+            walk(cid, 1)
+
+    # 热榜（重要性只排序不搬家）
+    hot = [n for nid, n in nodes.items() if nid != root_id and n.get("status") != "archived" and int(n.get("score", 0)) > 0]
+    hot.sort(key=lambda n: (-int(n.get("score", 0)), n["id"]))
+    if hot:
+        out.append("")
+        out.append(tr(lg, "## 热榜 (最常被真实用上)", "## Hot List (most reused)"))
+        for n in hot[:5]:
+            out.append(tr(lg, "- `%s` (热:%d, 用:%d) %s", "- `%s` (score:%d, used:%d) %s") % (
+                n["id"], int(n.get("score", 0)), int(n.get("used", 0)), path_str(data, n["id"])
+            ))
+
+    hint = tidy_hint(data, lang=lg)
+    if hint:
+        out.append("")
+        out.append(hint)
+
+    text = "\n".join(out)
+    raw = text.encode("utf-8")
+    if len(raw) > a.max_bytes:
+        text = raw[: a.max_bytes].decode("utf-8", "ignore").rstrip() + tr(
+            lg,
+            "\n... (已按预算截断，可用 `tree.py query` 或 `tree.py show <id>` 精准展开)",
+            "\n... (truncated to budget; use `step.py \"query\"` or `--show <id>` for details)",
+        )
+    print(text)
+    return 0
+
+
+def _kw_match(ang, k):
+    """关键词匹配: 完全相等最强; 子串仅在较短一方足够「有信息量」时成立(防 AI ⊂ AI味 误伤)。"""
+    if ang == k:
+        return 3.5
+    short, long_ = (ang, k) if len(ang) <= len(k) else (k, ang)
+    if short and short in long_:
+        cjk = len(_RE_CJK.findall(short))
+        if cjk >= 2 or (cjk == 0 and len(short) >= 4):
+            return 2.0
+    return 0.0
+
+
+def _score_candidates(candidates, angles):
+    """批量给候选节点按各角度打分: 预分词查询角度、每节点惰性缓存一次词袋，避免大树重复跑正则。"""
+    parsed = [(a.lower().strip(), tokenize(a)) for a in angles]
+    per = {}
+    for n in candidates:
+        title = (n.get("title") or "").lower()
+        kws = [k.lower() for k in (n.get("keywords") or [])]
+        summ = (n.get("summary") or "").lower()
+        n_toks = None
+        scores = []
+        for ang, ang_toks in parsed:
+            if not ang:
+                scores.append(0.0)
+                continue
+            s = 0.0
+            if len(ang) >= 2 and ang in title:
+                s += 4.0
+            if kws:
+                best_k = 0.0
+                for k in kws:
+                    m = _kw_match(ang, k)
+                    if m > best_k:
+                        best_k = m
+                        if best_k >= 3.5:
+                            break
+                s += best_k
+            if len(ang) >= 2 and ang in summ:
+                s += 2.0
+            if s == 0.0 and ang_toks:
+                if n_toks is None:
+                    n_toks = tokenize(title + " " + " ".join(kws) + " " + summ)
+                ov = len(ang_toks & n_toks)
+                if ov > 0:
+                    s += min(1.8, ov * 0.6)
+            scores.append(s)
+        per[n["id"]] = scores
+    return per
+
+
+_RE_REF_LINE = re.compile(r":L?\d+(?:-L?\d+)?$")
+
+
+def strip_ref_anchor(r):
+    """去掉本地 ref 末尾可选的 #symbol 或 :120-150 锚点(保留盘符与 URL)。"""
+    r = (r or "").strip()
+    if not r or r.startswith(("http://", "https://")):
+        return r
+    r = re.sub(r"#[^/\\]+$", "", r)
+    return _RE_REF_LINE.sub("", r)
+
+
+def _local_ref_path(root, r):
+    if r.startswith(("http://", "https://")):
+        return ""
+    for cand in (r, strip_ref_anchor(r)):
+        if not cand:
+            continue
+        full = cand if os.path.isabs(cand) else os.path.join(paths(root)["root"], cand)
+        if os.path.isfile(full) and full.lower().endswith(BODY_EXTS):
+            try:
+                if os.path.getsize(full) <= BODY_MAX_BYTES:
+                    return full
+            except OSError:
+                pass
+    return ""
+
+
+def body_hits(root, cand_nodes, angles):
+    """正文兜底: 扫描节点 refs 指向的本地文件, 只返回 {节点id: (分数, 命中角度)}, 永不返回正文。"""
+    angles = [a.lower() for a in angles if len(a.strip()) >= 2]
+    if not angles:
+        return {}
+    cache, out = {}, {}
+    for n in cand_nodes:
+        sc, hit = 0.0, []
+        for r in n.get("refs") or []:
+            full = _local_ref_path(root, r)
+            if not full:
+                continue
+            if full not in cache:
+                try:
+                    with io.open(full, "r", encoding="utf-8", errors="replace") as f:
+                        cache[full] = f.read().lower()
+                except OSError:
+                    cache[full] = ""
+            text = cache[full]
+            for ang in angles:
+                c = text.count(ang)
+                if c:
+                    sc += min(3.0, 1.5 + 0.3 * c)
+                    if ang not in hit:
+                        hit.append(ang)
+        if sc > 0:
+            out[n["id"]] = (sc, hit)
+    return out
+
+
+def _diffuse_assoc(data, candidates, core_ids, core_branches, ms_map, include_kw_fallback=False):
+    """沿联想图 1~2 跳扩散，综合边权、多源汇合、查询相关度、父子降权与高热度Hub抑制排序。"""
+    nodes = data.get("nodes", {})
+    root_id = data.get("root", "root")
+    graph = build_graph(data)
+    act, why = {}, {}
+
+    def edge(w):
+        return w / (w + 2.0)
+
+    hop1 = {}
+    for src in sorted(core_ids):
+        for nb, w in graph.get(src, {}).items():
+            if nb in core_ids or nb not in nodes:
+                continue
+            v = edge(w)
+            if nb not in hop1:
+                hop1[nb] = (v, "%s→%s" % (src, nb))
+            else:
+                pv, pp = hop1[nb]
+                hop1[nb] = (max(pv, v) + 0.35 * min(pv, v), pp if pv >= v else "%s→%s" % (src, nb))
+    for nb, (v, p) in hop1.items():
+        act[nb], why[nb] = v, p
+    for h, (v1, p1) in hop1.items():
+        for nb, w in graph.get(h, {}).items():
+            if nb in core_ids or nb == h or nb not in nodes:
+                continue
+            v = v1 * edge(w) * 0.65
+            if v > act.get(nb, 0.0):
+                act[nb], why[nb] = v, "%s→%s" % (p1, nb)
+
+    if include_kw_fallback and core_ids:
+        core_kws = set()
+        for cid in core_ids:
+            core_kws |= {k.lower() for k in (nodes[cid].get("keywords") or [])}
+        for n in candidates:
+            nid = n["id"]
+            if nid in core_ids:
+                continue
+            shared = {k.lower() for k in (n.get("keywords") or [])} & core_kws
+            if shared:
+                act[nid] = act.get(nid, 0.0) + 0.15 * len(shared)
+                why[nid] = (why.get(nid, "") + " +共享词:%s" % "/".join(sorted(shared)[:2])).strip()
+
+    core_family = set()
+    for cid in core_ids:
+        par = nodes[cid].get("parent")
+        if par and par != root_id:
+            core_family.add(par)
+    for n in candidates:
+        if n.get("parent") in core_ids:
+            core_family.add(n["id"])
+
+    ranked = []
+    for nid, v in act.items():
+        if nid not in nodes:
+            continue
+        ms = ms_map.get(nid, 0.0)
+        if not include_kw_fallback and v < 0.24 and ms < 0.6:
+            continue
+        cross = bool(core_branches) and (top_branch(data, nid) not in core_branches)
+        rel_boost = 1.0 + min(1.2, 0.35 * ms)
+        cross_boost = 1.25 if (cross and (v >= 0.26 or ms > 0)) else 1.0
+        fam_pen = 0.50 if nid in core_family else 1.0
+        hub_damp = 1.0 / (1.0 + 0.06 * max(0, len(graph.get(nid, {})) - 4))
+        fv = v * rel_boost * cross_boost * fam_pen * hub_damp
+        ranked.append((fv, "跨枝联想" if cross else "联想", nodes[nid], why[nid]))
+    ranked.sort(key=lambda x: (-x[0], -int(x[2].get("score", 0)), x[2]["id"]))
+    return ranked
+
+
+def search_compact(data, root, angles, n_core=2, n_extra=1):
+    """精简三区检索(供 step.py 用): 返回 (results, weak_flag)
+    results = [(tag, node, detail)], 最多 n_core 条核心 + n_extra 条跨枝联想/冷枝。"""
+    nodes = data.get("nodes", {})
+    root_id = data.get("root", "root")
+    candidates = [n for nid, n in nodes.items() if nid != root_id and n.get("status") != "archived"]
+    if not candidates or not angles:
+        return [], False
+
+    per = _score_candidates(candidates, angles)
+    weak_angles = [ang for i, ang in enumerate(angles) if max(v[i] for v in per.values()) < STRONG_HIT]
+    body = body_hits(root, candidates, weak_angles) if weak_angles else {}
+
+    ms_map = {}
+    scored = []
+    for n in candidates:
+        ms = sum(per[n["id"]])
+        tag = ""
+        if n["id"] in body:
+            ms += body[n["id"]][0]
+            tag = "正文:%s" % "/".join(body[n["id"]][1])
+        ms_map[n["id"]] = ms
+        if ms > 0:
+            heat_bonus = HEAT_W * min(int(n.get("score", 0)), 20)
+            scored.append((ms + heat_bonus, ms, n, tag))
+    scored.sort(key=lambda x: (-x[0], -int(x[2].get("score", 0)), x[2]["id"]))
+    core = [x for x in scored if x[1] >= CORE_MIN][:n_core]
+    picked = [("核心", n, tag) for _, _, n, tag in core]
+    picked_ids = {n["id"] for _, n, _ in picked}
+    core_branches = {top_branch(data, nid) for nid in picked_ids}
+
+    # 补充位: 沿联想图 1~2 跳综合排序; 若联想边弱且零查询重合，优先让高相关冷枝胜出
+    if n_extra > 0:
+        extra_cands = _diffuse_assoc(data, candidates, picked_ids, core_branches, ms_map, include_kw_fallback=False)
+        cur_round = int(data.get("round", 0))
+        rel = []
+        for _, ms, n, _ in scored:
+            if n["id"] in picked_ids:
+                continue
+            idle = max(0, cur_round - int(n.get("last_round", 0)))
+            rel.append((ms / (1.0 + 0.3 * int(n.get("score", 0))) * (1.0 + 0.05 * min(idle, 40)), ms, n))
+        rel.sort(key=lambda x: (-x[0], x[2]["id"]))
+
+        added_extra = 0
+        for fv, kind, n, w in extra_cands:
+            if added_extra >= n_extra:
+                break
+            if ms_map.get(n["id"], 0.0) == 0.0 and fv < 0.35 and rel and rel[0][1] >= CORE_MIN:
+                break
+            picked.append((kind, n, w))
+            picked_ids.add(n["id"])
+            added_extra += 1
+
+        need = (len(core) + n_extra) - len(picked)
+        if need > 0:
+            for _, _, n in rel:
+                if n["id"] in picked_ids:
+                    continue
+                picked.append(("冷枝", n, "相关但冷"))
+                picked_ids.add(n["id"])
+                need -= 1
+                if need <= 0:
+                    break
+    return picked, (not core)
+
+
+def cmd_query(a):
+    data = load_tree(a.root, readonly=True)
+    lg = resolve_lang(getattr(a, "lang", None), text=getattr(a, "q", ""), data=data)
+    nodes = data["nodes"]
+    root_id = data["root"]
+    brief = bool(getattr(a, "brief", False))
+    n_core = a.core if getattr(a, "core", None) is not None else (3 if brief else 5)
+    n_cross = a.cross if getattr(a, "cross", None) is not None else (1 if brief else 2)
+    n_cold = a.cold if getattr(a, "cold", None) is not None else (1 if brief else 2)
+    angles = parse_query(a.q)
+    if not angles:
+        print(tr(lg, '✗ 需要查询词，如: python tree.py query "主题词,反面词,跨界词"',
+                 '✗ Query required, e.g. python tree.py query "topic,risk,cross_domain"'))
+        return 1
+
+    candidates = [n for nid, n in nodes.items() if nid != root_id and n.get("status") != "archived"]
+    if not candidates:
+        print(tr(lg, "(记忆树为空) 任务后若有可复用结论，用 `tree.py add` 挂树。",
+                 "(empty tree) Add reusable takeaways after tasks with `step.py -n` or `tree.py add`."))
+        return 0
+
+    # 1. 核心主枝: 元数据匹配, 弱角度再走正文兜底
+    per = _score_candidates(candidates, angles)
+    weak_angles = [ang for i, ang in enumerate(angles) if max(v[i] for v in per.values()) < STRONG_HIT]
+    body = body_hits(a.root, candidates, weak_angles) if weak_angles else {}
+
+    ms_map = {}
+    scored = []
+    for n in candidates:
+        ms = sum(per[n["id"]])
+        tag = ""
+        if n["id"] in body:
+            ms += body[n["id"]][0]
+            tag = "正文命中:%s" % "/".join(body[n["id"]][1])
+        ms_map[n["id"]] = ms
+        if ms > 0:
+            heat_bonus = HEAT_W * min(int(n.get("score", 0)), 20)
+            scored.append((ms + heat_bonus, ms, n, tag))
+    scored.sort(key=lambda x: (-x[0], -int(x[2].get("score", 0)), x[2]["id"]))
+    core = [x for x in scored if x[1] >= CORE_MIN][: n_core]
+    core_ids = {x[2]["id"] for x in core}
+    core_branches = {top_branch(data, nid) for nid in core_ids}
+
+    # 2. 联想扩散: 复用统一 1~2 跳扩散与抗噪声排序 + 共享关键词兜底
+    diffused = _diffuse_assoc(data, candidates, core_ids, core_branches, ms_map, include_kw_fallback=True)
+    cross = [(fv, ("%s %s" % (kind, detail)).strip(), n) for fv, kind, n, detail in diffused[: n_cross]]
+    used_ids = core_ids | {n["id"] for _, _, n in cross}
+
+    # 3. 冷枝: 先「相关但冷」(弱匹配/挤出核心区的低热节点), 最后 1 位留给随机灵感(含已归档)
+    cur_round = int(data.get("round", 0))
+    rel_pool = []
+    for _, ms, n, _ in scored:
+        if n["id"] in used_ids:
+            continue
+        idle = max(0, cur_round - int(n.get("last_round", 0)))
+        rel_pool.append((ms / (1.0 + 0.3 * int(n.get("score", 0))) * (1.0 + 0.05 * min(idle, 40)), n))
+    rel_pool.sort(key=lambda x: (-x[0], x[1]["id"]))
+    n_rel = n_cold - 1 if n_cold >= 2 else n_cold
+    cold = [(n, "相关但冷") for _, n in rel_pool[:n_rel]]
+    taken = used_ids | {n["id"] for n, _ in cold}
+
+    seed_h = hashlib.md5(("%d:%s" % (cur_round, a.q)).encode("utf-8")).hexdigest()
+    rnd_pool = []
+    for nid, n in nodes.items():
+        if nid == root_id or nid in taken or n.get("merged_into"):
+            continue
+        seen = int(n.get("seen", 0))
+        idle = max(0, cur_round - int(n.get("last_round", 0)))
+        tie = int(hashlib.md5((seed_h + nid).encode("utf-8")).hexdigest()[:6], 16) / 16777216.0
+        ucb = (1.0 / (1.0 + seen)) * (1.0 + 0.1 * idle) + (0.05 if top_branch(data, nid) not in core_branches else 0.0) + tie * 0.3
+        rnd_pool.append((ucb, n))
+    rnd_pool.sort(key=lambda x: -x[0])
+    for _, n in rnd_pool[: max(0, n_cold - len(cold))]:
+        cold.append((n, "已归档打捞" if n.get("status") == "archived" else "随机灵感"))
+
+    # 输出
+    def fmt(n, extra=""):
+        refs = ", ".join(n.get("refs") or []) or tr(lg, "(无链接)", "(no refs)")
+        ex = (" | " + extra) if extra else ""
+        if brief:
+            return tr(lg, "  - `%s` (热:%d) **%s**%s\n    %s | 链接: %s",
+                      "  - `%s` (score:%d) **%s**%s\n    %s | refs: %s") % (
+                n["id"], int(n.get("score", 0)), n["title"], ex, n.get("summary", ""), refs
+            )
+        return tr(lg, "  - `%s` (热:%d, 见:%d, 用:%d | %s) **%s**%s\n    摘要: %s\n    链接: %s",
+                  "  - `%s` (score:%d, seen:%d, used:%d | %s) **%s**%s\n    Summary: %s\n    Refs: %s") % (
+            n["id"], int(n.get("score", 0)), int(n.get("seen", 0)), int(n.get("used", 0)),
+            path_str(data, n["id"]), n["title"], ex, n.get("summary", ""), refs
+        )
+
+    print(tr(lg, "== Memory Anywhere 三区查树: %s ==", "== Memory Anywhere 3-Zone Query: %s ==") % " / ".join(angles))
+    print(tr(lg, "\n[1. 核心主枝 (%d)]", "\n[1. Core (%d)]") % len(core))
+    if core:
+        for _, ms, n, tag in core:
+            t_disp = tag.replace("正文:", "body:") if (lg != "zh" and tag.startswith("正文:")) else tag
+            print(fmt(n, tr(lg, "匹配:%.1f%s", "match:%.1f%s") % (ms, (" " + t_disp) if t_disp else "")))
+    else:
+        print(tr(lg, "  (0 命中)", "  (0 hits)"))
+
+    print(tr(lg, "\n[2. 联想扩散 (%d)]", "\n[2. Associations (%d)]") % len(cross))
+    if cross:
+        for _, w, n in cross:
+            w_disp = w.replace("跨枝联想", "cross-branch").replace("联想", "assoc").replace("+共享词:", "+shared:") if lg != "zh" else w
+            print(fmt(n, w_disp))
+    else:
+        print(tr(lg, "  (暂无联想)", "  (none)"))
+
+    print(tr(lg, "\n[3. 冷枝打捞 (%d)]", "\n[3. Cold Salvage (%d)]") % len(cold))
+    if cold:
+        cold_map = {"相关但冷": "related/cold", "已归档打捞": "archived salvage", "随机灵感": "random spark"}
+        for n, w in cold:
+            print(fmt(n, cold_map.get(w, w) if lg != "zh" else w))
+    else:
+        print(tr(lg, "  (树中无其余冷枝)", "  (none)"))
+
+    all_top = {top_branch(data, n["id"]) for n in candidates}
+    print("")
+    if len(angles) >= 2 and len(core_branches) <= 1 and len(all_top) >= 2:
+        print(tr(lg,
+                 "⚠ [发散提醒] %d 个查询角度全部落在单一主干，可参考上方联想/冷枝或换跨界词。",
+                 "⚠ [Divergence] All %d query angles landed in one trunk; check associations/cold hits or try cross-domain terms.") % len(angles))
+
+    shown = [n["id"] for _, _, n, _ in core] + [n["id"] for _, _, n in cross] + [n["id"] for n, _ in cold]
+    try:
+        if shown:
+            with tree_lock(a.root):
+                fresh = load_tree(a.root)
+                for nid in shown:
+                    if nid in fresh["nodes"]:
+                        fresh["nodes"][nid]["seen"] = int(fresh["nodes"][nid].get("seen", 0)) + 1
+                save_tree(fresh, a.root, rebuild_md=False)
+                log_event({"op": "query", "angles": angles, "core": [n["id"] for _, _, n, _ in core], "shown": shown}, a.root)
+        else:
+            log_event({"op": "query", "angles": angles, "core": [], "shown": []}, a.root)
+    except PermissionError:
+        pass
+    return 0
+
+
+def cmd_add(a):
+    with tree_lock(a.root):
+        return _cmd_add_locked(a)
+
+
+def _cmd_add_locked(a):
+    data = load_tree(a.root)
+    lg = resolve_lang(getattr(a, "lang", None), text="%s %s %s" % (a.title or "", a.summary or "", a.kw or ""), data=data)
+    nodes = data["nodes"]
+    root_id = data["root"]
+    if a.status not in VALID_STATUS:
+        print(tr(lg, "✗ --status 仅允许: %s", "✗ Invalid --status, allowed: %s") % "/".join(VALID_STATUS))
+        return 1
+    if a.origin not in VALID_ORIGIN:
+        print(tr(lg, "✗ --origin 仅允许: %s", "✗ Invalid --origin, allowed: %s") % "/".join(VALID_ORIGIN))
+        return 1
+
+    kws = parse_list(a.kw)
+    summary = (a.summary or "").strip()
+    title = (a.title or "").strip()
+    if not title or not summary:
+        print(tr(lg, "✗ --title 与 --summary 必填", "✗ --title and --summary are required"))
+        return 1
+
+    par = (a.parent or "auto").strip()
+    if par == "auto":
+        par = suggest_parent(data, title, kws, summary)
+    if par not in nodes:
+        print(tr(lg, "✗ 父节点不存在: %s", "✗ Parent node not found: %s") % par)
+        return 1
+
+    refs = [r.strip() for r in (a.ref or []) if r.strip()]
+    links = [x.strip() for x in (a.link or []) if x.strip() and x.strip() in nodes]
+    bad_links = [x.strip() for x in (a.link or []) if x.strip() and x.strip() not in nodes]
+
+    nid = "n-%04d" % int(data.get("next_id", 1))
+    data["next_id"] = int(data.get("next_id", 1)) + 1
+    ts = today_str()
+    node = {
+        "id": nid,
+        "parent": par,
+        "title": title,
+        "keywords": kws,
+        "summary": summary,
+        "refs": refs,
+        "links": links,
+        "assoc": {},
+        "status": a.status,
+        "origin": a.origin,
+        "pin": bool(a.pin),
+        "score": 3 if a.pin else 0,
+        "seen": 0,
+        "used": 0,
+        "expires_when": (a.expires or "").strip(),
+        "created": ts,
+        "updated": ts,
+        "last_used": "",
+        "last_round": int(data.get("round", 0)),
+    }
+    # 同主题重复软预警(只提示不拦截)
+    sim_warn = None
+    new_toks = node_tokens(node)
+    if len(new_toks) >= 2:
+        best_j, best_id = 0.0, ""
+        for oid, on in nodes.items():
+            if oid == root_id or on.get("status") == "archived":
+                continue
+            otoks = node_tokens(on)
+            if len(otoks) < 2:
+                continue
+            jac = len(new_toks & otoks) / float(len(new_toks | otoks))
+            if jac > best_j:
+                best_j, best_id = jac, oid
+        if best_j >= DUP_WARN_JACCARD and best_id:
+            sim_warn = (best_id, nodes[best_id]["title"][:24], best_j)
+
+    nodes[nid] = node
+    auto_links = auto_associate(data, nid)
+    save_tree(data, a.root, rebuild_md=True)
+    log_event({"op": "add", "id": nid, "parent": par, "origin": a.origin, "status": a.status}, a.root)
+
+    print(tr(lg, "✓ 已挂树: `%s` → 父:`%s` (%s)", "✓ Added `%s` -> parent:`%s` (%s)") % (nid, par, path_str(data, nid)))
+    if auto_links:
+        print(tr(lg, "  ~ 自动联想: %s", "  ~ Auto-linked: %s") % ", ".join("`%s`(%s)" % (x, nodes[x]["title"][:16]) for x in auto_links))
+    if sim_warn:
+        print(tr(lg,
+                 "⚠ 疑似与现有节点 `%s`(%s) 高度相似(重合 %.2f)，同主题优先 `tree.py update` 或后续 `tidy.py merge`",
+                 "⚠ High similarity with `%s`(%s) (overlap %.2f); prefer updating or `tidy.py merge`") % sim_warn)
+    if len(kws) > KW_SOFT_LIMIT:
+        print(tr(lg,
+                 "⚠ 关键词偏多(%d个 > %d): 建议控制在 4~8 个核心词，避免泛匹配污染检索",
+                 "⚠ Too many keywords (%d > %d): keep 4-8 core terms to avoid noisy recall") % (len(kws), KW_SOFT_LIMIT))
+    if len(summary) > SUMMARY_SOFT_LIMIT:
+        print(tr(lg,
+                 "⚠ 摘要偏长(%d字 > %d): 记忆树只存摘要，正文请放文件用 --ref 指向",
+                 "⚠ Summary long (%d chars > %d): store full text in a file and link via --ref") % (len(summary), SUMMARY_SOFT_LIMIT))
+    if a.status == "done" and not refs:
+        print(tr(lg,
+                 "⚠ 已完成节点未挂 --ref 链接（若有对应文件或URL，建议用 `tree.py update %s --add-ref ...` 补上）",
+                 "⚠ Done node has no --ref (attach a file/URL via `tree.py update %s --add-ref ...`)") % nid)
+    if bad_links:
+        print(tr(lg, "⚠ 忽略不存在的虫洞链接: %s", "⚠ Ignored missing --link IDs: %s") % ", ".join(bad_links))
+    if par == root_id and a.origin == "self" and not any(r.startswith(("http://", "https://")) for r in refs):
+        print(tr(lg, "提示: 新开一级主干建议先查外部成熟方案 (adopt/extend/build)",
+                 "Tip: before opening a new top-level trunk, check existing solutions (adopt/extend/build)"))
+    return 0
+
+
+def cmd_update(a):
+    with tree_lock(a.root):
+        return _cmd_update_locked(a)
+
+
+def _cmd_update_locked(a):
+    data = load_tree(a.root)
+    lg = resolve_lang(getattr(a, "lang", None), text="%s %s %s" % (a.title or "", a.summary or "", a.add_kw or ""), data=data)
+    nodes = data["nodes"]
+    if a.id not in nodes or a.id == data["root"]:
+        print(tr(lg, "✗ 节点不存在或不可改: %s", "✗ Node not found or immutable: %s") % a.id)
+        return 1
+    n = nodes[a.id]
+    if a.title:
+        n["title"] = a.title.strip()
+    if a.summary:
+        n["summary"] = a.summary.strip()
+    if a.status:
+        if a.status not in VALID_STATUS:
+            print(tr(lg, "✗ --status 无效", "✗ Invalid --status"))
+            return 1
+        n["status"] = a.status
+    if a.origin:
+        if a.origin not in VALID_ORIGIN:
+            print(tr(lg, "✗ --origin 无效", "✗ Invalid --origin"))
+            return 1
+        n["origin"] = a.origin
+    if getattr(a, "set_kw", None) is not None:
+        n["keywords"] = parse_list(a.set_kw)
+    if a.add_kw:
+        for k in parse_list(a.add_kw):
+            if k not in n["keywords"]:
+                n["keywords"].append(k)
+    if a.add_ref:
+        for r in a.add_ref:
+            r = r.strip()
+            if r and r not in n["refs"]:
+                n["refs"].append(r)
+    if a.add_link:
+        for lk in a.add_link:
+            lk = lk.strip()
+            if lk in nodes and lk != a.id and lk not in n["links"]:
+                n["links"].append(lk)
+    if a.expires is not None:
+        n["expires_when"] = a.expires.strip()
+    if a.pin:
+        n["pin"] = True
+        n["score"] = max(3, int(n.get("score", 0)))
+    if a.unpin:
+        n["pin"] = False
+    n["updated"] = today_str()
+    n["last_round"] = int(data.get("round", 0))
+    save_tree(data, a.root, rebuild_md=True)
+    log_event({"op": "update", "id": a.id, "status": n["status"]}, a.root)
+    print(tr(lg, "✓ 已更新 `%s`: %s [%s]", "✓ Updated `%s`: %s [%s]") % (a.id, n["title"], n["status"]))
+    if len(n["keywords"]) > KW_SOFT_LIMIT:
+        print(tr(lg,
+                 "⚠ 关键词偏多(%d个 > %d): 建议用 `--set-kw` 精简为 4~8 个核心词，避免泛匹配污染检索",
+                 "⚠ Too many keywords (%d > %d): trim to 4-8 core terms with `--set-kw`") % (len(n["keywords"]), KW_SOFT_LIMIT))
+    if len(n.get("summary", "")) > SUMMARY_SOFT_LIMIT:
+        print(tr(lg,
+                 "⚠ 摘要偏长(%d字 > %d): 记忆树只存摘要，正文请放文件用 --add-ref 指向",
+                 "⚠ Summary long (%d chars > %d): store details in a file and link via --add-ref") % (len(n.get("summary", "")), SUMMARY_SOFT_LIMIT))
+    return 0
+
+
+def cmd_show(a):
+    data = load_tree(a.root, readonly=True)
+    nodes = data["nodes"]
+    n_hint = nodes.get(a.id) or {}
+    lg = resolve_lang(getattr(a, "lang", None), text=(n_hint.get("title") or "") + " " + (n_hint.get("summary") or ""), data=data)
+    if a.id not in nodes:
+        print(tr(lg, "✗ 节点不存在: %s", "✗ Node not found: %s") % a.id)
+        return 1
+    n = nodes[a.id]
+    cmap = children_map(data)
+    print(tr(lg, "ID: %s | 状态: %s | 来源: %s | 置顶: %s", "ID: %s | Status: %s | Origin: %s | Pin: %s") % (
+        n["id"], n["status"], n["origin"], n.get("pin", False)))
+    print(tr(lg, "路径: %s (深度 %d)", "Path: %s (depth %d)") % (path_str(data, a.id), depth_of(data, a.id)))
+    print(tr(lg, "标题: %s", "Title: %s") % n["title"])
+    print(tr(lg, "关键词: %s", "Keywords: %s") % (", ".join(n.get("keywords") or []) or "-"))
+    print(tr(lg, "摘要: %s", "Summary: %s") % (n.get("summary") or "-"))
+    print(tr(lg, "热度: score=%d | seen=%d | used=%d | last_used=%s",
+             "Heat: score=%d | seen=%d | used=%d | last_used=%s") % (
+        int(n.get("score", 0)), int(n.get("seen", 0)), int(n.get("used", 0)), n.get("last_used") or "-"
+    ))
+    print(tr(lg, "链接(refs): %s", "Refs: %s") % (", ".join(n.get("refs") or []) or "-"))
+    print(tr(lg, "虫洞(links): %s", "Links: %s") % (", ".join(n.get("links") or []) or "-"))
+    asc = sorted((n.get("assoc") or {}).items(), key=lambda kv: -float(kv[1]))
+    print(tr(lg, "联想(assoc): %s", "Assoc: %s") % (", ".join("%s(%.2f)" % (k, float(v)) for k, v in asc[:8]) or "-"))
+    if n.get("merged_into"):
+        print(tr(lg, "已合并入: %s", "Merged into: %s") % n["merged_into"])
+    if n.get("expires_when"):
+        print(tr(lg, "失效条件: %s", "Expires when: %s") % n["expires_when"])
+    kids = cmap.get(a.id, [])
+    print(tr(lg, "子节点 (%d): %s", "Children (%d): %s") % (
+        len(kids), ", ".join("%s(%s)" % (k, nodes[k]["title"][:18]) for k in kids) or "-"))
+    return 0
+
+
+# ---------- 自检 ----------
+def self_check():
+    import contextlib
+    tmp = mk_temp_dir("memanywhere_tree_")
+    ok = True
+    fails = []
+
+    def chk(cond, name):
+        nonlocal ok
+        if not cond:
+            ok = False
+            fails.append(name)
+
+    def add(**kw):
+        base = dict(root=tmp, link=[], status="done", origin="self", pin=False, expires="", ref=[])
+        base.update(kw)
+        with contextlib.redirect_stdout(io.StringIO()):
+            return cmd_add(argparse.Namespace(**base))
+
+    def q(text, core=None, cross=None, cold=None, brief=False):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cmd_query(argparse.Namespace(root=tmp, q=text, core=core, cross=cross, cold=cold, brief=brief))
+        return buf.getvalue()
+
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_init(argparse.Namespace(root=tmp))
+        os.makedirs(os.path.join(tmp, "work"), exist_ok=True)
+        with io.open(os.path.join(tmp, "work", "drum.md"), "w", encoding="utf-8") as f:
+            f.write("# 鼓\n底鼓与军鼓之间用侧链压缩让低频让位。\n")
+        add(parent="root", title="游戏AI架构", kw="AI,状态机", summary="AI决策分层主干", ref=["work/ai.md"])      # n-0001
+        add(parent="root", title="音频合成", kw="音效,8bit", summary="芯片音乐与反馈音效", ref=["work/sfx.md"])   # n-0002
+        add(parent="auto", title="链式状态机复现", kw="状态机,AI", summary="同seed复现决策序列",
+            ref=["https://example.com/fsm"], link=["n-0002"], origin="external")                              # n-0003
+        add(parent="n-0002", title="噪声鼓包络", kw="噪声,节奏", summary="短包络切出打击感", ref=["work/drum.md"])  # n-0004
+        data = load_tree(tmp)
+        chk(data["nodes"]["n-0003"]["parent"] == "n-0001", "auto 挂载")
+        chk(depth_of(data, "n-0003") == 2, "深度")
+        chk(os.path.isfile(paths(tmp)["md"]), "TREE.md")
+
+        # 三区: 核心 n-0003, 虫洞联想带出 n-0002, 冷枝存在
+        out = q("状态机,风险,节奏")
+        core_part = out.split("[2.")[0]
+        cross_part = out.split("[2.")[1].split("[3.")[0]
+        chk("n-0003" in core_part, "核心命中")
+        chk("n-0002" in cross_part and "联想" in cross_part, "虫洞联想")
+        chk("冷枝" in out, "冷枝区")
+
+        # 子串误伤: 'AI味' 不应把只有关键词 AI 的节点拉进核心区
+        out = q("AI味")
+        chk("[1. 核心主枝 (0)]" in out, "子串误伤修复")
+
+        # 正文兜底: 关键词只在 refs 正文里 (含 #symbol 与 :line 锚点兼容)
+        chk(strip_ref_anchor("D:/proj/a.c#my_func") == "D:/proj/a.c"
+            and strip_ref_anchor("D:/proj/a.c:12-34") == "D:/proj/a.c"
+            and strip_ref_anchor("work/drum.md#sidechain") == "work/drum.md", "ref锚点剥离")
+        out = q("侧链压缩")
+        chk("n-0004" in out.split("[2.")[0] and "正文命中" in out, "正文兜底")
+
+        # add 自动跨枝联想: 新主干「节奏游戏判定」应自动连到 n-0004(共享关键词 节奏)
+        add(parent="root", title="节奏游戏判定", kw="节奏,判定", summary="判定窗口与打击反馈")                    # n-0005
+        data = load_tree(tmp)
+        chk("n-0004" in (data["nodes"]["n-0005"].get("assoc") or {}), "add 自动联想")
+        chk("n-0005" in (data["nodes"]["n-0004"].get("assoc") or {}), "联想双向")
+
+        # 正文泛词不误连: 仅摘要撞多个常见虚词不应自动建跨枝边
+        add(parent="root", title="车规验签规范", kw="车规,验签", summary="必须新增命令并复用默认结论")            # n-0006
+        add(parent="root", title="个人写作风格", kw="写作,风格", summary="必须新增命令并复用默认结论")            # n-0007
+        data = load_tree(tmp)
+        chk("n-0006" not in (data["nodes"]["n-0007"].get("assoc") or {}), "正文泛词不误连")
+
+        # 两跳扩散与弱噪声让位给相关冷枝
+        out = q("判定窗口", core=1, cross=3)
+        chk("n-0004" in out.split("[2.")[1].split("[3.")[0], "联想扩散一跳")
+        d_sc = load_tree(tmp)
+        # n-0006(核心) 与 n-0007(无关) 仅有一条衰减弱边 0.45；同时有一条高相关冷枝 n-0008
+        d_sc["nodes"]["n-0008"] = dict(d_sc["nodes"]["n-0006"], id="n-0008", parent="n-0006",
+                                       title="车规回滚策略", kw=["车规", "回滚"], summary="防回滚校验", score=0, assoc={})
+        d_sc["nodes"]["n-0008"]["keywords"] = ["车规", "回滚"]
+        add_assoc(d_sc["nodes"], "n-0006", "n-0007", 0.45)
+        res_sc, _ = search_compact(d_sc, tmp, ["车规", "验签"], n_core=1, n_extra=1)
+        chk(len(res_sc) == 2 and res_sc[1][0] == "冷枝" and res_sc[1][1]["id"] == "n-0008", "弱噪声让位冷枝")
+        # 2 跳可达: n-0003(核心) -> n-0001(父,被降权,无查询词) -> n-0009(2跳跨枝强边且相关)
+        d_sc["nodes"]["n-0009"] = dict(d_sc["nodes"]["n-0005"], id="n-0009", parent="n-0005",
+                                       title="状态机复现工具", keywords=["状态机", "复现"], summary="确定性回放", score=0, assoc={})
+        d_sc["nodes"]["n-0003"]["links"] = []
+        d_sc["nodes"]["n-0003"]["assoc"] = {"n-0001": 1.0}
+        d_sc["nodes"]["n-0001"]["assoc"] = {"n-0003": 1.0, "n-0009": 3.0}
+        d_sc["nodes"]["n-0009"]["assoc"] = {"n-0001": 3.0}
+        res_2h, _ = search_compact(d_sc, tmp, ["链式状态机", "复现"], n_core=1, n_extra=1)
+        chk(len(res_2h) == 2 and res_2h[1][1]["id"] == "n-0009" and res_2h[1][2].count("→") == 2, "2跳联想可达")
+
+        # 整理提示: 人为把新增数推到阈值
+        data2 = load_tree(tmp)
+        data2["tidy_next_id"] = data2["next_id"] - TIDY_NEW_NODES
+        chk(bool(tidy_hint(data2)), "整理提示")
+
+        # v3: --brief 紧凑查树 + add 重复预警 + update --set-kw 与关键词膨胀提醒
+        out_brief = q("状态机,节奏", brief=True)
+        chk("链接:" in out_brief and "摘要:" not in out_brief, "brief 紧凑模式")
+        buf_dup = io.StringIO()
+        with contextlib.redirect_stdout(buf_dup):
+            cmd_add(argparse.Namespace(
+                root=tmp, parent="auto", title="链式状态机复现", kw="状态机,AI",
+                summary="同seed复现决策序列", ref=[], link=[], status="done", origin="self", pin=False, expires=""
+            ))
+        chk("高度相似" in buf_dup.getvalue(), "add 相似预警")
+        buf_kw = io.StringIO()
+        with contextlib.redirect_stdout(buf_kw):
+            cmd_update(argparse.Namespace(
+                root=tmp, id="n-0001", title="", summary="", status="", origin="",
+                set_kw=",".join("词%d" % i for i in range(KW_SOFT_LIMIT + 2)),
+                add_kw="", add_ref=[], add_link=[], expires=None, pin=False, unpin=False
+            ))
+        chk("关键词偏多" in buf_kw.getvalue(), "kw 膨胀提醒")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_update(argparse.Namespace(
+                root=tmp, id="n-0001", title="", summary="", status="", origin="",
+                set_kw="AI,状态机", add_kw="", add_ref=[], add_link=[], expires=None, pin=False, unpin=False
+            ))
+        chk(load_tree(tmp)["nodes"]["n-0001"]["keywords"] == ["AI", "状态机"], "set-kw 精简")
+
+        print("[tree.py self-check]", "OK" if ok else "FAIL: " + ", ".join(fails))
+        return 0 if ok else 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if "--self-check" in argv:
+        return self_check()
+    ap = argparse.ArgumentParser(description="Memory Anywhere pointer-first memory tree core engine")
+    ap.add_argument("--root", default=DEFAULT_ROOT, help="Data root dir (default: MEMORY_ANYWHERE_ROOT or script dir)")
+    ap.add_argument("--lang", default=DEFAULT_LANG, choices=VALID_LANGS, help="Output language: auto (follow chat), zh, or en")
+    sub = ap.add_subparsers(dest="cmd")
+
+    sub.add_parser("init", help="初始化空记忆树")
+
+    vw = sub.add_parser("view", help="查看树冠工作台")
+    vw.add_argument("--depth", type=int, default=3)
+    vw.add_argument("--max-bytes", dest="max_bytes", type=int, default=3500)
+
+    qr = sub.add_parser("query", help="三区反路径依赖查树")
+    qr.add_argument("q", help="单关键词或逗号分隔的多角度关键词")
+    qr.add_argument("--brief", action="store_true", help="紧凑模式(默认 core=3/cross=1/cold=1，省 Token，适合切题重查)")
+    qr.add_argument("--core", type=int, default=None)
+    qr.add_argument("--cross", type=int, default=None)
+    qr.add_argument("--cold", type=int, default=None)
+
+    ad = sub.add_parser("add", help="新增总结节点并挂树")
+    ad.add_argument("--parent", default="auto", help="父节点 id 或 auto")
+    ad.add_argument("--title", required=True)
+    ad.add_argument("--kw", default="", help="逗号分隔关键词")
+    ad.add_argument("--summary", required=True, help="1-2句核心摘要")
+    ad.add_argument("--ref", action="append", default=[], help="指向真实文件或 URL（可重复）")
+    ad.add_argument("--link", action="append", default=[], help="跨枝虫洞节点 id（可重复）")
+    ad.add_argument("--status", default="done", choices=VALID_STATUS)
+    ad.add_argument("--origin", default="self", choices=VALID_ORIGIN)
+    ad.add_argument("--pin", action="store_true")
+    ad.add_argument("--expires", default="")
+
+    up = sub.add_parser("update", help="更新已有节点")
+    up.add_argument("id")
+    up.add_argument("--title", default="")
+    up.add_argument("--summary", default="")
+    up.add_argument("--status", default="")
+    up.add_argument("--origin", default="")
+    up.add_argument("--set-kw", dest="set_kw", default=None, help="整组替换关键词(用于精简膨胀词表)")
+    up.add_argument("--add-kw", dest="add_kw", default="")
+    up.add_argument("--add-ref", dest="add_ref", action="append", default=[])
+    up.add_argument("--add-link", dest="add_link", action="append", default=[])
+    up.add_argument("--expires", default=None)
+    up.add_argument("--pin", action="store_true")
+    up.add_argument("--unpin", action="store_true")
+
+    sh = sub.add_parser("show", help="查看单个节点详情")
+    sh.add_argument("id")
+
+    a = ap.parse_args(argv)
+    table = {
+        "init": cmd_init,
+        "view": cmd_view,
+        "query": cmd_query,
+        "add": cmd_add,
+        "update": cmd_update,
+        "show": cmd_show,
+    }
+    if not a.cmd:
+        print(__doc__)
+        return 2
+    try:
+        return table[a.cmd](a)
+    except TimeoutError:
+        lg = resolve_lang(getattr(a, "lang", None))
+        print(tr(lg, "⚠ 记忆树忙，请稍后重试", "⚠ Memory tree busy, please retry shortly"))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

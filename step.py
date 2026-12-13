@@ -1,0 +1,888 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""step.py —— Memory Anywhere 跨客户端统一入口（零 Hook 自举步进器：先结算上一步，再检索下一步）。
+
+零第三方依赖、零客户端 Hook、纯 Python 3 标准库，兼容所有带终端或 MCP 的 AI 客户端。
+数据 100% 兼容旧版 memory/tree.json、TREE.md、events.jsonl。
+
+唯一日常用法（4 个元素全可选，顺序随意）:
+  python step.py "话题词,风险词"                              # 开场/切题: 只搜下一步
+  python step.py "下个话题" -n "标题：1-2句结论" -r "路径" -u "旧id"  # 先记新坑再搜下一步
+  python step.py "下个话题" -n "n-0004 更新后的结论"           # 先更新旧节点再搜下一步
+  python step.py -n "标题：结论" -r "路径" -u "旧id"           # 省略查询词 = 收尾仅结算
+  python step.py -u "旧id"                                    # 无新坑, 仅给用过的旧节点加分
+  python step.py -n "标题：结论" -p n-0047                     # 手动指定挂载父节点; 配合 'n-xxxx' 更新则为挪位
+
+低频维护开关:
+  python step.py --view | --show n-0001 | --check | --tidy [--apply|undo|...] | --self-check
+"""
+import argparse
+import datetime
+import io
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import tree as T  # noqa: E402
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+SELF_GAIN = 3
+ANCESTOR_GAIN = 1         # v7: 只回传给直接父节点(v6 回传全部祖先, 实测把一级主干全顶到封顶 30)
+SCORE_CAP = 30            # 单节点热分软上限, 防高频父节点滚雪球霸榜
+DECAY_STEP = 1
+PIN_FLOOR = 3
+CO_USE_MAX = 10
+DECAY_COOLDOWN_HOURS = 6  # 全树 -1 衰减每 6h 或跨自然日最多执行一次
+
+_NODE_ID_RE = re.compile(r"^(n-\d{3,})(?:$|(?:\s+|[:：\-]\s*)(.*))$", re.I | re.S)
+_APPEND_RE = re.compile(r"^(?:补充\s*[:：]?\s*|\+\s*)(.+)$", re.S)
+_EXPLICIT_KW_RE = re.compile(r"\s*[\[【]([^\]】]{1,80})[\]】]\s*$")
+
+
+# ============================================================
+# 1. 计分与衰减引擎（内置）
+# ============================================================
+def _parse_ts(ts_str):
+    if not ts_str:
+        return 0.0
+    try:
+        return datetime.datetime.strptime(ts_str[:19], "%Y-%m-%dT%H:%M:%S").timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _should_decay(data, now_ts=None):
+    last = data.get("last_decay_ts") or ""
+    if not last or last[:10] != T.today_str():
+        return True
+    cur = datetime.datetime.now().timestamp() if now_ts is None else now_ts
+    return (cur - _parse_ts(last)) >= DECAY_COOLDOWN_HOURS * 3600
+
+
+def reinforce_chain(data, used_ids, self_gain=SELF_GAIN, ancestor_gain=ANCESTOR_GAIN, score_cap=SCORE_CAP):
+    """用到的节点自身 +3(used+1)，直接父节点 +1（同轮去重，均封顶 score_cap）。"""
+    nodes = data.get("nodes", {})
+    root_id = data.get("root", "root")
+    today = T.today_str()
+    cur_round = int(data.get("round", 0)) + 1
+
+    uniq = []
+    for x in used_ids:
+        x = (x or "").strip()
+        if x and x != root_id and x in nodes and x not in uniq:
+            uniq.append(x)
+
+    touched, anc_boosted = {}, set()
+    for nid in uniq:
+        n = nodes[nid]
+        old = int(n.get("score", 0))
+        new_sc = min(score_cap, old + self_gain)
+        n["score"] = new_sc
+        n["used"] = int(n.get("used", 0)) + 1
+        n["last_used"] = today
+        n["last_round"] = cur_round
+        if new_sc > old:
+            touched[nid] = touched.get(nid, 0) + (new_sc - old)
+
+        for anc in T.ancestors(data, nid)[:1]:
+            if anc == root_id or anc in anc_boosted:
+                continue
+            anc_boosted.add(anc)
+            an = nodes[anc]
+            a_old = int(an.get("score", 0))
+            a_new = min(score_cap, a_old + ancestor_gain)
+            an["score"] = a_new
+            an["last_used"] = today
+            an["last_round"] = cur_round
+            if a_new > a_old:
+                touched[anc] = touched.get(anc, 0) + (a_new - a_old)
+    return touched
+
+
+def decay_all(data, step=DECAY_STEP, pin_floor=PIN_FLOOR, skip=None):
+    nodes = data.get("nodes", {})
+    root_id = data.get("root", "root")
+    skip_set = set(skip or ())
+    decayed = 0
+    for nid, n in nodes.items():
+        if nid == root_id or nid in skip_set:
+            continue
+        floor = pin_floor if n.get("pin") else 0
+        old = int(n.get("score", 0))
+        new_sc = max(floor, old - step)
+        if new_sc != old:
+            n["score"] = new_sc
+            decayed += 1
+    data["round"] = int(data.get("round", 0)) + 1
+    return decayed
+
+
+def co_use_link(data, ids, max_n=CO_USE_MAX):
+    nodes = data.get("nodes", {})
+    root_id = data.get("root", "root")
+    grp = [x for x in ids if x in nodes and x != root_id][:max_n]
+    if len(grp) < 2:
+        return 0
+    w = 1.0 / (len(grp) - 1)
+    pairs = 0
+    for i in range(len(grp)):
+        for j in range(i + 1, len(grp)):
+            T.add_assoc(nodes, grp[i], grp[j], w)
+            pairs += 1
+    return pairs
+
+
+# ============================================================
+# 2. 宽容笔记解析（防 AI 输错格式）
+# ============================================================
+def parse_note(raw):
+    """解析 -n 文本:
+    - 以 'n-0004 ...' 开头 → ('update', 'n-0004', '', body, explicit_kws)
+    - 普通 '标题：结论 [词1,词2]' → ('add', '', title, summary, explicit_kws)
+    - 无冒号自动截前 24 字当标题、全文当摘要，永不因格式小毛病报错。
+    """
+    text = (raw or "").strip()
+    if not text:
+        return ("none", "", "", "", [])
+
+    explicit_kws = []
+    m_kw = _EXPLICIT_KW_RE.search(text)
+    if m_kw:
+        explicit_kws = T.parse_list(m_kw.group(1))
+        text = text[: m_kw.start()].strip()
+
+    m_id = _NODE_ID_RE.match(text)
+    if m_id:
+        return ("update", m_id.group(1).lower(), "", (m_id.group(2) or "").strip(), explicit_kws)
+
+    # 按首个中文冒号或英文冒号(排除 C:/ D:/ http:// 与 10:30 时间)拆标题与摘要
+    sep_idx = -1
+    for i, ch in enumerate(text):
+        if ch == "：":
+            sep_idx = i
+            break
+        if ch == ":" and i >= 2 and not (
+            i + 1 < len(text) and (text[i + 1] in ("/", "\\") or (text[i - 1].isdigit() and text[i + 1].isdigit()))
+        ):
+            sep_idx = i
+            break
+    if 0 < sep_idx <= 48:
+        title = text[:sep_idx].strip()
+        summary = text[sep_idx + 1 :].strip() or title
+    else:
+        title = text[:24].strip() + ("…" if len(text) > 24 else "")
+        summary = text
+    return ("add", "", title, summary, explicit_kws)
+
+
+def _parse_used(raw):
+    if not raw:
+        return []
+    return [x.lower() for x in re.findall(r"n-\d{3,}", str(raw), re.I)]
+
+
+# ============================================================
+# 3. 核心步进操作（锁内原子结算 + 精简三区检索）
+# ============================================================
+def _spill_summary(root, nid, n, old):
+    """把旧摘要追加到 work/notes/<id>.md 并挂为 ref(正文兜底仍可搜到), 返回相对路径。"""
+    rel = "work/notes/%s.md" % nid
+    full = os.path.join(T.paths(root)["work"], "notes", nid + ".md")
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with io.open(full, "a", encoding="utf-8", newline="\n") as f:
+        f.write("## %s %s 旧摘要\n\n%s\n\n" % (T.today_str(), n.get("title", ""), old))
+    if rel not in n["refs"]:
+        n["refs"].append(rel)
+    return rel
+
+
+def _node_label(data, nid):
+    n = data["nodes"].get(nid) or {}
+    return "root" if nid == data.get("root", "root") else "%s %s" % (nid, (n.get("title") or "")[:16])
+
+
+def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, parent="", lang="zh"):
+    """在锁内对已加载的 data 执行结算（不落盘，由 run_step 统一单次落盘）:
+    返回 (did_commit, commit_line, warns, commit_event)。"""
+    lg = lang if lang in ("zh", "en") else "zh"
+    nodes = data["nodes"]
+    root_id = data["root"]
+    raw_parent = (parent or "").strip().lower()
+    parent = raw_parent
+    warns = []
+    if parent and parent != root_id and parent not in nodes:
+        warns.append(T.tr(lg, "⚠ 忽略不存在的父节点 -p %s", "⚠ Ignored missing parent -p %s") % raw_parent)
+        parent = ""
+    clean_refs = [r.strip() for r in (refs or []) if r and r.strip()]
+    used_arg = [x for x in _parse_used(used_raw) if x in nodes and x != root_id]
+
+    mode, target_id, title, summary, explicit_kws = parse_note(note_raw)
+    touched_id = ""
+    action_msg = ""
+
+    if mode == "update" and target_id in nodes and target_id != root_id:
+        n = nodes[target_id]
+        if summary:
+            m_app = _APPEND_RE.match(summary)
+            if m_app and n.get("summary"):
+                extra = m_app.group(1).strip()
+                if extra and extra not in n["summary"]:
+                    sep = "；" if lg == "zh" else "; "
+                    merged = n["summary"].rstrip("；;。.") + sep + extra
+                    if len(merged) > T.SUMMARY_HARD_LIMIT:
+                        rel = _spill_summary(root, target_id, n, n["summary"])
+                        n["summary"] = extra
+                        warns.append(T.tr(
+                            lg,
+                            "⚠ 追加后超 %d 字: 旧摘要已移入 %s，现摘要=本次补充；建议 -n \"%s 综合结论\" 重写",
+                            "⚠ Append exceeded %d chars: prior summary moved to %s, summary=new note; consider rewriting with -n \"%s consolidated takeaway\"",
+                        ) % (T.SUMMARY_HARD_LIMIT, rel, target_id))
+                    else:
+                        n["summary"] = merged
+            else:
+                n["summary"] = summary
+        if explicit_kws:
+            old_kws = [k for k in n["keywords"] if k not in explicit_kws]
+            n["keywords"] = (explicit_kws + old_kws)[: T.KW_SOFT_LIMIT]
+        for r in clean_refs:
+            if r not in n["refs"]:
+                n["refs"].append(r)
+        n["updated"] = T.today_str()
+        touched_id = target_id
+        action_msg = T.tr(lg, "更新 `%s`", "updated `%s`") % target_id
+        if parent and parent != n.get("parent"):
+            if parent == target_id or target_id in T.ancestors(data, parent):
+                warns.append(T.tr(lg, "⚠ 忽略 -p %s（会成环）", "⚠ Ignored -p %s (would create cycle)") % parent)
+            else:
+                n["parent"] = parent
+                action_msg += T.tr(lg, " 挪到 %s", " moved to %s") % _node_label(data, parent)
+        if len(n.get("summary", "")) > T.SUMMARY_SOFT_LIMIT:
+            warns.append(T.tr(
+                lg,
+                "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 -r 指向",
+                "⚠ Summary long (%d chars > %d); store full text in a file and link via -r",
+            ) % (len(n["summary"]), T.SUMMARY_SOFT_LIMIT))
+    elif mode in ("add", "update"):
+        # 若 update 指向了不存在的 id，宽容降级为新增，不丢内容
+        if mode == "update":
+            title = summary[:24].strip() or target_id
+        kws = explicit_kws or T.extract_keywords(title, summary)
+        par = parent or T.suggest_parent(data, title, kws, summary, hint_ids=used_arg)
+        nid = "n-%04d" % int(data.get("next_id", 1))
+        data["next_id"] = int(data.get("next_id", 1)) + 1
+        ts = T.today_str()
+        node = {
+            "id": nid,
+            "parent": par,
+            "title": title,
+            "keywords": kws,
+            "summary": summary,
+            "refs": clean_refs,
+            "links": [],
+            "assoc": {},
+            "status": "done",
+            "origin": "self",
+            "pin": False,
+            "score": 0,
+            "seen": 0,
+            "used": 0,
+            "expires_when": "",
+            "created": ts,
+            "updated": ts,
+            "last_used": "",
+            "last_round": int(data.get("round", 0)),
+        }
+        # 重复软预警（不拦截）
+        new_toks = T.node_tokens(node)
+        if len(new_toks) >= 2:
+            best_j, best_id = 0.0, ""
+            for oid, on in nodes.items():
+                if oid == root_id or on.get("status") == "archived":
+                    continue
+                otoks = T.node_tokens(on)
+                if len(otoks) < 2:
+                    continue
+                jac = len(new_toks & otoks) / float(len(new_toks | otoks))
+                if jac > best_j:
+                    best_j, best_id = jac, oid
+            if best_j >= T.DUP_WARN_JACCARD and best_id:
+                warns.append(T.tr(
+                    lg,
+                    "⚠ 与 `%s`(%s) 相似(%.0f%%)，同主题下次可直接 `-n \"%s 新结论\"`",
+                    "⚠ Similar to `%s`(%s) (%.0f%%); next time update directly via `-n \"%s new takeaway\"`",
+                ) % (best_id, nodes[best_id]["title"][:18], best_j * 100, best_id))
+        nodes[nid] = node
+        T.auto_associate(data, nid)
+        touched_id = nid
+        reparent_hint = "" if parent else T.tr(lg, "，挂错可 -n \"%s\" -p 正确父id", ", fix parent via -n \"%s\" -p <id>") % nid
+        action_msg = T.tr(lg, "新增 `%s`(父:%s%s)", "added `%s`(parent:%s%s)") % (nid, _node_label(data, par), reparent_hint)
+        if len(summary) > T.SUMMARY_SOFT_LIMIT:
+            warns.append(T.tr(
+                lg,
+                "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 -r 指向",
+                "⚠ Summary long (%d chars > %d); store full text in a file and link via -r",
+            ) % (len(summary), T.SUMMARY_SOFT_LIMIT))
+
+    all_used = []
+    for x in used_arg + ([touched_id] if touched_id else []):
+        if x and x not in all_used:
+            all_used.append(x)
+
+    if not all_used and not touched_id:
+        return False, None, warns, None
+
+    gained = reinforce_chain(data, all_used)
+    pairs = co_use_link(data, all_used)
+    do_decay = force_decay or _should_decay(data)
+    if do_decay:
+        decayed = decay_all(data, skip=set(all_used) | set(gained.keys()))
+        data["last_decay_ts"] = T.now_iso()
+    else:
+        decayed = 0
+        data["round"] = int(data.get("round", 0)) + 1
+
+    ev = {
+        "op": "step_commit",
+        "round": data["round"],
+        "touched": touched_id,
+        "used": all_used,
+        "gained": gained,
+        "decayed": decayed,
+        "co_use_pairs": pairs,
+    }
+
+    parts = []
+    if action_msg:
+        parts.append(action_msg)
+    if gained:
+        g_str = ",".join("%s(+%d→%d)" % (k, v, data["nodes"][k]["score"]) for k, v in list(gained.items())[:4])
+        parts.append(T.tr(lg, "加分:", "boost:") + g_str)
+    if pairs:
+        parts.append(T.tr(lg, "共现+%d", "co-use+%d") % pairs)
+    parts.append(
+        T.tr(lg, "衰减:-1(%d)", "decay:-1(%d)") % decayed
+        if do_decay
+        else T.tr(lg, "衰减:跳过(6h内)", "decay:skip(<6h)")
+    )
+    return True, T.tr(lg, "[结算 #%d] %s", "[Commit #%d] %s") % (data["round"], " | ".join(parts)), warns, ev
+
+
+def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent="", lang="auto", fallback_lang=""):
+    commit_line, warns, hint = None, [], ""
+    clean_refs = [r.strip() for r in (refs or []) if r and r.strip()]
+    has_note = bool((note or "").strip())
+    has_commit = bool(has_note or _parse_used(used))
+    angles = T.parse_query(q)
+    chat_text = ((q or "") + " " + (note or "")).strip()
+    lg = T.resolve_lang(lang, text=chat_text, fallback=fallback_lang)
+
+    if clean_refs and not has_note:
+        print(T.tr(lg, "⚠ 忽略 -r（需配合 -n 新增或更新节点才会挂接路径）",
+                   "⚠ Ignored -r (requires -n to attach refs to a new or updated node)"))
+        if not has_commit and not angles:
+            return 0
+    if (parent or "").strip() and not has_note:
+        print(T.tr(lg, "⚠ 忽略 -p（需配合 -n 新增或 'n-xxxx' 更新才会生效）",
+                   "⚠ Ignored -p (requires -n to set or change a node's parent)"))
+        if not has_commit and not angles:
+            return 0
+
+    if not has_commit and not angles:
+        try:
+            data = T.load_tree(root, readonly=True)
+        except TimeoutError:
+            print(T.tr(lg, "⚠ 记忆树忙，请稍后重试", "⚠ Memory tree busy, please retry shortly"))
+            return 1
+        lg = T.resolve_lang(lang, text=chat_text, data=data, fallback=fallback_lang)
+        print(T.tr(lg, "Memory Anywhere 步进器 | 轮次:%d | 节点:%d",
+                   "Memory Anywhere Stepper | round:%d | nodes:%d") % (int(data.get("round", 0)), len(data["nodes"]) - 1))
+        print(T.tr(lg,
+                   '用法: python step.py "查询词" [-n "标题：结论"] [-r "路径"] [-u "旧id"]',
+                   'Usage: python step.py "query" [-n "Title: takeaway"] [-r "path"] [-u "used_id"]'))
+        print(T.tr(lg,
+                   '      省略查询词 = 仅结算收尾; -n "n-0001 新结论" = 替换, -n "n-0001 补充：..." = 追加',
+                   '       omit query = commit only; -n "n-0001 new" = replace, -n "n-0001 +extra" = append'))
+        h = T.tidy_hint(data, lang=lg)
+        if h:
+            print(h)
+        return 0
+
+    results = []
+    readonly_fallback = False
+    try:
+        with T.tree_lock(root):
+            data = T.load_tree(root)
+            lg = T.resolve_lang(lang, text=chat_text, data=data, fallback=fallback_lang)
+            did_commit, commit_ev = False, None
+            if has_commit:
+                did_commit, commit_line, warns, commit_ev = _commit_on_data(
+                    data, root, note, clean_refs, used, force_decay=force_decay, parent=parent, lang=lg
+                )
+            shown = []
+            if angles:
+                results, _ = T.search_compact(data, root, angles, n_core=2, n_extra=1)
+                shown = [n["id"] for _, n, _ in results]
+                for nid in shown:
+                    data["nodes"][nid]["seen"] = int(data["nodes"][nid].get("seen", 0)) + 1
+            if did_commit or shown:
+                T.save_tree(data, root=root, rebuild_md=did_commit)
+            if commit_ev:
+                T.log_event(commit_ev, root=root)
+            if angles:
+                T.log_event({
+                    "op": "query",
+                    "angles": angles,
+                    "core": [n["id"] for kind, n, _ in results if kind == "核心"],
+                    "shown": shown,
+                }, root=root)
+            hint = T.tidy_hint(data, lang=lg)
+    except TimeoutError:
+        print(T.tr(lg, "⚠ 记忆树忙，请稍后重试", "⚠ Memory tree busy, please retry shortly"))
+        return 1
+    except PermissionError:
+        if has_commit:
+            print(T.tr(
+                lg,
+                "✗ 数据目录不可写（可能处于受限沙箱）: %s — 写入请改用 MCP 工具 memory_step 或切换可写权限",
+                "✗ Data dir not writable (sandboxed?): %s — use MCP tool memory_step or writable permissions",
+            ) % T.paths(root)["root"])
+            return 1
+        data = T.load_tree(root, readonly=True)
+        lg = T.resolve_lang(lang, text=chat_text, data=data, fallback=fallback_lang)
+        results, _ = T.search_compact(data, root, angles, n_core=2, n_extra=1)
+        hint = T.tidy_hint(data, lang=lg)
+        readonly_fallback = True
+
+    if commit_line:
+        print(commit_line)
+    for w in warns:
+        print("  " + w)
+    if angles:
+        print(T.tr(lg, "[检索] %s", "[Recall] %s") % " / ".join(angles))
+        if results:
+            badge_en = {"跨枝联想": "Cross-branch", "联想": "Assoc", "冷枝": "Cold"}
+            for kind, n, detail in results:
+                if kind == "核心":
+                    badge = ""
+                else:
+                    badge = "[%s] " % (kind if lg == "zh" else badge_en.get(kind, kind))
+                dt = (n.get("updated") or n.get("created") or "")[:10]
+                dt_s = (" [%s]" % dt) if dt else ""
+                ref_s = ", ".join((n.get("refs") or [])[:2]) or "-"
+                summ = (n.get("summary") or "")[:140]
+                print("- %s`%s`%s %s — %s | %s" % (badge, n["id"], dt_s, n["title"], summ, ref_s))
+        else:
+            print(T.tr(lg, "- (无相关记录)", "- (no matching memory)"))
+        print(T.tr(
+            lg,
+            '[下一步] 切题/下阶段: `python step.py "新话题" [-n "标题：结论" -r "路径" -u "旧id"]` | 结束仅结算: 省略查询词',
+            '[Next] Switch/next stage: `python step.py "next topic" [-n "Title: takeaway" -r "path" -u "used_id"]` | Commit only: omit query',
+        ))
+        if readonly_fallback:
+            print(T.tr(lg,
+                       "(只读模式：数据目录不可写，写操作请改用 MCP 工具 memory_step)",
+                       "(Read-only mode: data dir not writable; use MCP tool memory_step for writes)"))
+
+    if hint:
+        print(hint)
+    return 0
+
+
+# ============================================================
+# 4. 只读体检
+# ============================================================
+def run_health_check(root, lang="auto", fallback_lang=""):
+    data = T.load_tree(root, readonly=True)
+    lg = T.resolve_lang(lang, data=data, fallback=fallback_lang)
+    nodes = data.get("nodes", {})
+    root_id = data.get("root", "root")
+    root_dir = T.paths(root)["root"]
+    red, warn = [], []
+    if root_id not in nodes:
+        red.append(T.tr(lg, "✗ 缺少根节点: %s", "✗ Missing root node: %s") % root_id)
+    else:
+        for nid, n in nodes.items():
+            if nid == root_id:
+                continue
+            par = n.get("parent")
+            if not par or par not in nodes:
+                red.append(T.tr(lg, "✗ 孤儿节点 `%s`: 父 `%s` 不存在", "✗ Orphan node `%s`: parent `%s` missing") % (nid, par))
+                continue
+            seen, cur = {nid}, par
+            while cur and cur in nodes:
+                if cur in seen:
+                    red.append(T.tr(lg, "✗ 环路: `%s`", "✗ Cycle detected: `%s`") % nid)
+                    break
+                seen.add(cur)
+                cur = nodes[cur].get("parent")
+            for r in n.get("refs") or []:
+                if r.startswith(("http://", "https://")):
+                    continue
+                base = T.strip_ref_anchor(r)
+                found = any(
+                    os.path.exists(c if os.path.isabs(c) else os.path.join(root_dir, c))
+                    for c in (r, base) if c
+                )
+                if not found:
+                    warn.append(T.tr(lg, "⚠ `%s` 链接不存在: %s", "⚠ `%s` broken ref: %s") % (nid, r))
+    hint = T.tidy_hint(data, lang=lg)
+    if hint:
+        warn.append(hint)
+    for m in red:
+        print("  " + m)
+    if not red:
+        print(T.tr(lg, "✓ 记忆树体检通过 (轮次 %d | 节点 %d)", "✓ Memory tree healthy (round %d | nodes %d)") % (int(data.get("round", 0)), len(nodes) - 1))
+    for m in warn:
+        print("  " + m)
+    print(T.tr(lg, "结论: %s", "Status: %s") % (T.tr(lg, "红", "RED") if red else T.tr(lg, "绿", "GREEN")))
+    return 1 if red else 0
+
+
+def run_archive(root, nid, lang="auto"):
+    """一步归档/作废误记或过期节点(移出检索与 TREE.md，但保留在 tree.json 中可查)。"""
+    nid = (nid or "").strip().lower()
+    try:
+        with T.tree_lock(root):
+            data = T.load_tree(root)
+            nodes = data["nodes"]
+            n_hint = nodes.get(nid) or {}
+            lg = T.resolve_lang(lang, text=(n_hint.get("title") or "") + " " + (n_hint.get("summary") or ""), data=data)
+            if not nid or nid == data["root"] or nid not in nodes:
+                print(T.tr(lg, "✗ 节点不存在或为根: %s", "✗ Node not found or is root: %s") % nid)
+                return 1
+            n = nodes[nid]
+            n["status"] = "archived"
+            n["updated"] = T.today_str()
+            T.save_tree(data, root=root, rebuild_md=True)
+            T.log_event({"op": "archive", "id": nid}, root=root)
+            print(T.tr(lg, "✓ 已归档作废 `%s` (%s)", "✓ Archived `%s` (%s)") % (nid, n.get("title", "")[:30]))
+    except PermissionError:
+        lg = T.resolve_lang(lang)
+        print(T.tr(
+            lg,
+            "✗ 数据目录不可写（可能处于受限沙箱）: %s — 请切换可写权限后执行 --archive",
+            "✗ Data dir not writable (sandboxed?): %s — switch to writable permissions to run --archive",
+        ) % T.paths(root)["root"])
+        return 1
+    return 0
+
+
+def _norm_path(p):
+    p = os.path.abspath(p).replace("\\", "/")
+    return (p[0].upper() + p[1:]) if (len(p) >= 2 and p[1] == ":" and p[0].isalpha()) else p
+
+
+def print_config(root, lang="auto"):
+    """打印开箱即用的 MCP 客户端配置片段（只输出到 stdout，不改动任何本机配置文件）。"""
+    import json
+    lang_opt = (lang or "auto").strip().lower()
+    if lang_opt not in T.VALID_LANGS:
+        lang_opt = "auto"
+    mcp_path = _norm_path(os.path.join(HERE, "mcp_server.py"))
+    data_dir = _norm_path(T.paths(root)["root"])
+    base_args = ["-B", mcp_path, "--root", data_dir]
+    if lang_opt in ("zh", "en"):
+        base_args += ["--lang", lang_opt]
+    generic = {
+        "mcpServers": {
+            "memory-anywhere": {
+                "command": "python",
+                "args": base_args,
+            }
+        }
+    }
+    cli_lang_suffix = (" --lang %s" % lang_opt) if lang_opt in ("zh", "en") else ""
+    dsh_args = ", ".join("'%s'" % x for x in base_args)
+    print("# Language: %s (default 'auto' follows chat language; pass --lang en|zh or set MEMORY_ANYWHERE_LANG to lock)\n" % lang_opt)
+    print("# 1. Claude Code (user-scoped so cross-project memory works everywhere)")
+    print('claude mcp add --scope user memory-anywhere -- python -B "%s" --root "%s"%s\n' % (mcp_path, data_dir, cli_lang_suffix))
+    print("# 2. Claude Desktop / Cursor / Antigravity (Settings -> MCP) / Windsurf / Cline")
+    print("#    For Antigravity plugin install (~/.gemini/config/plugins/memory-anywhere/), see integrations/antigravity-plugin/")
+    print(json.dumps(generic, ensure_ascii=False, indent=2))
+    print("\n# 3. DeepSeek Harness (Settings -> MCP Manager, or config bundle cordis.patch.yml)")
+    print("#    Do NOT edit profile cordis.yml directly; install a bundle with cordis.patch.yml:")
+    print("- insert:")
+    print("    - id: mcp-memory-anywhere")
+    print("      name: '@deepseek-ai/dsh-mcp-client'")
+    print("      config:")
+    print("        serverName: memory-anywhere")
+    print("        transport: stdio")
+    print("        command: python")
+    print("        args: [%s]" % dsh_args)
+    print("        failOnStartupError: true")
+    return 0
+
+
+# ============================================================
+# 5. 自检（含多线程并发锁写测试）
+# ============================================================
+def self_check():
+    import contextlib
+    import io as _io
+    import shutil
+    import threading
+
+    tmp = T.mk_temp_dir("memanywhere_step_")
+    fails = []
+
+    def chk(c, name):
+        if not c:
+            fails.append(name)
+
+    def run_cap(*args, **kw):
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = run_step(tmp, *args, **kw)
+        return rc, buf.getvalue()
+
+    try:
+        T.save_tree(T.make_empty_tree(), root=tmp)
+
+        # 1) 开场空树只搜
+        rc, out = run_cap(q="Godot,报错")
+        chk(rc == 0 and "[检索]" in out and "[结算" not in out and "[下一步]" in out, "开场只搜")
+
+        # 2) 记新坑 + 搜下一步（自动提取关键词 + 拆标题摘要）
+        rc, out = run_cap(q="Godot,import", note="Godot无头报错：新建项目首次check-only前须先--import", refs=["D:/demo/project.godot"])
+        chk(rc == 0 and "新增 `n-0001`" in out and "n-0001" in out.split("[检索]")[1], "新增并检出")
+        d1 = T.load_tree(tmp)
+        chk("Godot" in d1["nodes"]["n-0001"]["keywords"], "自动抽词")
+
+        # 3) 以 n-xxxx 开头自动更新: 补充保留旧摘要, 普通更新替换旧摘要
+        rc, out = run_cap(note="n-0001 补充：新增autoload后也需重跑--import", used="n-0001")
+        chk(rc == 0 and "更新 `n-0001`" in out and "[检索]" not in out, "更新并纯收尾")
+        s_app = T.load_tree(tmp)["nodes"]["n-0001"]["summary"]
+        chk("check-only" in s_app and "autoload" in s_app, "补充更新保留旧摘要")
+
+        # 3b) 标题边界: 节点号开头的标题不当成更新; 时间 10:30 不误拆; 仅 -r 提示
+        chk(parse_note("n-0001与n-0002冲突：两者端口撞车")[0] == "add", "节点号标题不误判更新")
+        t_mode, _, t_title, t_sum, _ = parse_note("10:30 崩溃：定时任务超时")
+        chk(t_mode == "add" and t_title == "10:30 崩溃" and t_sum == "定时任务超时", "时间冒号不误拆")
+        rc_r, out_r = run_cap(refs=["D:/only_ref.txt"], lang="zh")
+        chk(rc_r == 0 and "忽略 -r" in out_r, "仅传-r提示")
+        chk("无头报错" in T.extract_keywords("Godot无头报错") and bool(T.extract_keywords("后台下载不可用")), "中文抽词不切碎")
+
+        # 3c) links 关联节点不被白加分
+        d_lk = T.load_tree(tmp)
+        d_lk["nodes"]["n-0009"] = dict(d_lk["nodes"]["n-0001"], id="n-0009", score=0, used=0, links=[])
+        d_lk["nodes"]["n-0001"]["links"] = ["n-0009"]
+        T.save_tree(d_lk, root=tmp, rebuild_md=False)
+        run_cap(note="n-0001 覆盖后的最终结论")
+        d_lk2 = T.load_tree(tmp)
+        chk(d_lk2["nodes"]["n-0001"]["summary"] == "覆盖后的最终结论", "普通更新替换摘要")
+        chk(d_lk2["nodes"]["n-0009"]["score"] == 0 and d_lk2["nodes"]["n-0009"]["used"] == 0, "links不白加分")
+        del d_lk2["nodes"]["n-0009"]
+        d_lk2["nodes"]["n-0001"]["links"] = []
+        T.save_tree(d_lk2, root=tmp, rebuild_md=False)
+
+        # 4) 无冒号宽容解析 + 6h 冷却期跳过衰减
+        rc, out = run_cap(q="音频", note="噪声鼓短包络能切出清脆打击感适合8bit音效反馈 [音频,节奏]")
+        chk(rc == 0 and "新增 `n-0002`" in out and "跳过(6h内)" in out, "无冒号宽容与冷却")
+        chk(T.load_tree(tmp)["nodes"]["n-0002"]["keywords"] == ["音频", "节奏"], "显式括号词")
+
+        # 5) 同轮祖先去重 + SCORE_CAP 封顶
+        d_cap = T.load_tree(tmp)
+        d_cap["nodes"]["n-0003"] = dict(d_cap["nodes"]["n-0001"], id="n-0003", parent="n-0001", score=0)
+        d_cap["nodes"]["n-0004"] = dict(d_cap["nodes"]["n-0001"], id="n-0004", parent="n-0001", score=SCORE_CAP - 1)
+        d_cap["nodes"]["n-0001"]["score"] = 0
+        reinforce_chain(d_cap, ["n-0003", "n-0004"])
+        chk(d_cap["nodes"]["n-0001"]["score"] == ANCESTOR_GAIN, "祖先同轮去重")
+        chk(d_cap["nodes"]["n-0004"]["score"] == SCORE_CAP, "热分30封顶")
+
+        # 5b) 空格句查询切词; 只回传直接父节点
+        chk(T.parse_query("docker build  超时,缓存") == ["docker", "build", "超时", "缓存"], "空格切词")
+        d_cap["nodes"]["n-0005"] = dict(d_cap["nodes"]["n-0001"], id="n-0005", parent="n-0003", score=0)
+        d_cap["nodes"]["n-0001"]["score"] = 0
+        s3 = d_cap["nodes"]["n-0003"]["score"]
+        reinforce_chain(d_cap, ["n-0005"])
+        chk(d_cap["nodes"]["n-0003"]["score"] == s3 + ANCESTOR_GAIN and d_cap["nodes"]["n-0001"]["score"] == 0, "只回传父节点")
+
+        # 5c) 防链表化(深层叶子改挂兄弟) / -p 指定父 / -p 挪位与成环拦截 / 追加溢出
+        d_ch = T.make_empty_tree()
+        prev = "root"
+        for i in range(1, 4):
+            nid = "n-%04d" % (100 + i)
+            d_ch["nodes"][nid] = dict(d_ch["nodes"]["root"], id=nid, parent=prev, title="构建缓存链%s号" % "一二三"[i - 1],
+                                       keywords=["构建", "缓存"], summary="构建缓存失效排查", pin=False)
+            prev = nid
+        par = T.suggest_parent(d_ch, "构建缓存链三号后续", ["构建", "缓存"], "构建缓存失效排查")
+        chk(par == "n-0102", "深层叶子改挂兄弟")
+        rc, out = run_cap(note="手动挂载测试：指定父节点", parent="n-0002")
+        nid_p = re.search(r"新增 `(n-\d+)`", out).group(1)
+        chk(T.load_tree(tmp)["nodes"][nid_p]["parent"] == "n-0002", "-p 指定父")
+        run_cap(note="%s 补充：挪位" % nid_p, parent="n-0001")
+        chk(T.load_tree(tmp)["nodes"][nid_p]["parent"] == "n-0001", "-p 挪位")
+        rc, out = run_cap(note="n-0001 补充：成环", parent=nid_p)
+        chk("成环" in out and T.load_tree(tmp)["nodes"]["n-0001"]["parent"] == "root", "-p 成环拦截")
+        long_add = "甲" * (T.SUMMARY_HARD_LIMIT - 5)
+        run_cap(note="%s %s" % (nid_p, long_add))
+        rc, out = run_cap(note="%s 补充：最新结论乙丙丁戊己庚辛壬癸子丑寅卯" % nid_p)
+        n_sp = T.load_tree(tmp)["nodes"][nid_p]
+        note_f = os.path.join(tmp, "work", "notes", nid_p + ".md")
+        chk(n_sp["summary"].startswith("最新结论") and os.path.isfile(note_f) and "work/notes/%s.md" % nid_p in n_sp["refs"]
+            and long_add in io.open(note_f, encoding="utf-8").read(), "追加溢出到 notes")
+
+        # 5d) 检索带日期 + #symbol ref 体检不误报 + --archive 一步作废 + --print-config
+        rc_d, out_d = run_cap(q="Godot")
+        chk(("[%s]" % T.today_str()) in out_d, "检索带日期")
+        ref_f = os.path.join(tmp, "work", "demo.py")
+        os.makedirs(os.path.dirname(ref_f), exist_ok=True)
+        with io.open(ref_f, "w", encoding="utf-8") as f:
+            f.write("def my_fn():\n    pass\n")
+        run_cap(note="n-0001 补充：带锚点ref", refs=["work/demo.py#my_fn", "work/demo.py:1-2"])
+        buf_hc = _io.StringIO()
+        with contextlib.redirect_stdout(buf_hc):
+            run_health_check(tmp)
+        chk("work/demo.py" not in buf_hc.getvalue(), "锚点ref体检通过")
+        with contextlib.redirect_stdout(_io.StringIO()):
+            chk(run_archive(tmp, nid_p) == 0, "archive返回0")
+        chk(T.load_tree(tmp)["nodes"][nid_p]["status"] == "archived", "archive状态")
+        buf_cfg = _io.StringIO()
+        with contextlib.redirect_stdout(buf_cfg):
+            chk(print_config(tmp) == 0, "print-config返回0")
+        chk("memory-anywhere" in buf_cfg.getvalue() and "claude mcp add --scope user" in buf_cfg.getvalue()
+            and "dsh-mcp-client" in buf_cfg.getvalue() and "cordis.patch.yml" in buf_cfg.getvalue(), "print-config输出")
+
+        # 5e) 衰减轮跳过本轮新加/刚加分节点 (+3->3 而非 +3->2)
+        d_dec = T.load_tree(tmp)
+        old_n2_score = int(d_dec["nodes"]["n-0002"]["score"])
+        chk(old_n2_score > 0, "衰减基线非零")
+        rc_fd, out_fd = run_cap(note="衰减验证：新节点同轮不应被扣分", force_decay=True)
+        nid_fd = re.search(r"新增 `(n-\d+)`", out_fd).group(1)
+        d_dec2 = T.load_tree(tmp)
+        chk(rc_fd == 0 and ("%s(+3→3)" % nid_fd) in out_fd and d_dec2["nodes"][nid_fd]["score"] == SELF_GAIN
+            and d_dec2["nodes"]["n-0002"]["score"] == max(0, old_n2_score - DECAY_STEP), "新节点首轮不衰减")
+
+        # 5f) 沙箱只读降级：lock 报 PermissionError 时只读体检/检索可用，写操作给出清晰提示
+        orig_lock = T.tree_lock
+        @contextlib.contextmanager
+        def _deny_lock(*_a, **_kw):
+            raise PermissionError("sandbox denied .lock")
+            yield
+        T.tree_lock = _deny_lock
+        try:
+            buf_ro = _io.StringIO()
+            with contextlib.redirect_stdout(buf_ro):
+                chk(run_health_check(tmp) == 0, "只读降级体检")
+                chk(T.cmd_view(argparse.Namespace(root=tmp, depth=2, max_bytes=3200)) == 0, "只读降级view")
+                chk(T.cmd_show(argparse.Namespace(root=tmp, id="n-0001")) == 0, "只读降级show")
+            rc_ro_q, out_ro_q = run_cap(q="Godot 报错")
+            chk(rc_ro_q == 0 and "n-0001" in out_ro_q and "只读模式" in out_ro_q, "只读降级检索")
+            rc_ro_q_en, out_ro_q_en = run_cap(q="Godot")
+            chk(rc_ro_q_en == 0 and "n-0001" in out_ro_q_en and "Read-only mode" in out_ro_q_en, "只读降级英文跟随")
+            rc_ro_w, out_ro_w = run_cap(note="只读写入测试：应被优雅拦截")
+            chk(rc_ro_w == 1 and "memory_step" in out_ro_w, "只读写入提示MCP")
+        finally:
+            T.tree_lock = orig_lock
+
+        # 5g) 双语自动跟随与显式 --lang 锁定
+        rc_en, out_en = run_cap(q="docker build", note="Docker cache: clean layer before rebuild")
+        chk(rc_en == 0 and "[Commit #" in out_en and "[Recall] docker / build" in out_en and "[Next]" in out_en, "英文输入自动跟随en")
+        rc_zh_f, out_zh_f = run_cap(q="docker build", lang="zh")
+        chk(rc_zh_f == 0 and "[检索] docker / build" in out_zh_f and "[下一步]" in out_zh_f, "显式--lang zh锁定")
+        rc_en_f, out_en_f = run_cap(q="Godot 报错", lang="en")
+        chk(rc_en_f == 0 and "[Recall] Godot / 报错" in out_en_f and "[Next]" in out_en_f, "显式--lang en锁定")
+        buf_cfg_en = _io.StringIO()
+        with contextlib.redirect_stdout(buf_cfg_en):
+            chk(print_config(tmp, lang="en") == 0, "print-config --lang en返回0")
+        chk('"--lang"' in buf_cfg_en.getvalue() and "--lang en" in buf_cfg_en.getvalue(), "print-config透传lang")
+
+        # 6) 并发锁压力测试: 6 个写线程 + 2 个连续读线程同时运行, 必须无异常、不撞号、不丢节点
+        errs = []
+        stop_read = threading.Event()
+
+        def worker(idx):
+            try:
+                run_step(tmp, note="并发节点%d：测试文件锁并发写入编号不冲突" % idx)
+            except Exception as e:
+                errs.append(e)
+
+        def reader():
+            try:
+                while not stop_read.is_set():
+                    T.cmd_view(argparse.Namespace(root=tmp, depth=2, max_bytes=3200))
+                    T.cmd_show(argparse.Namespace(root=tmp, id="n-0001"))
+                    run_health_check(tmp)
+            except Exception as e:
+                errs.append(e)
+
+        ws = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        rs = [threading.Thread(target=reader) for _ in range(2)]
+        with contextlib.redirect_stdout(_io.StringIO()):
+            for t in rs:
+                t.start()
+            for t in ws:
+                t.start()
+            for t in ws:
+                t.join()
+            stop_read.set()
+            for t in rs:
+                t.join()
+        d_conc = T.load_tree(tmp)
+        chk(not errs and len(d_conc["nodes"]) == 1 + 5 + 6, "并发读写无异常无撞号")
+
+        # 7) 体检绿
+        with contextlib.redirect_stdout(_io.StringIO()):
+            chk(run_health_check(tmp) == 0, "体检通过")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    print("[step.py self-check]", "OK" if not fails else "FAIL: " + ", ".join(fails))
+    return 0 if not fails else 1
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    # 透传 --tidy 子命令给 tidy.py（如 step.py --tidy --apply / --tidy undo）
+    if "--tidy" in argv:
+        import tidy
+        idx = argv.index("--tidy")
+        rest = argv[:idx] + argv[idx + 1 :]
+        return tidy.main(rest)
+
+    ap = argparse.ArgumentParser(description="Memory Anywhere self-bootstrapping stepper (commit previous + recall next)")
+    ap.add_argument("q", nargs="?", default="", help="Next topic query (omit to commit only)")
+    ap.add_argument("-n", "--note", default="", help="Note: 'Title: takeaway' to add, 'n-0001 new' to update")
+    ap.add_argument("-r", "--ref", action="append", default=[], help="Absolute file path, work/ relative path, or URL")
+    ap.add_argument("-u", "--used", default="", help="Used node IDs from prior step (comma-separated)")
+    ap.add_argument("-p", "--parent", default="", help="Explicit parent node ID (with -n; reparents on update)")
+    ap.add_argument("--root", default=T.DEFAULT_ROOT, help="Memory tree data root directory")
+    ap.add_argument("--lang", default=T.DEFAULT_LANG, choices=T.VALID_LANGS, help="Output language: auto (follow chat), zh, or en")
+    ap.add_argument("--force-decay", action="store_true", help="Force one global decay ignoring 6h cooldown")
+    ap.add_argument("--view", action="store_true", help="Show canopy dashboard")
+    ap.add_argument("--show", default="", help="Show details of a single node ID")
+    ap.add_argument("--check", action="store_true", help="Run read-only integrity check")
+    ap.add_argument("--archive", default="", help="Archive/deprecate a node ID in one step")
+    ap.add_argument("--print-config", action="store_true", help="Print ready-to-paste MCP client configs")
+    ap.add_argument("--self-check", action="store_true", help="Run self-check suite (incl. concurrent lock test)")
+    a = ap.parse_args(argv)
+
+    if a.self_check:
+        return self_check()
+    if a.print_config:
+        return print_config(a.root, lang=a.lang)
+    try:
+        if a.view:
+            return T.cmd_view(argparse.Namespace(root=a.root, depth=3, max_bytes=3200, lang=a.lang))
+        if a.show:
+            return T.cmd_show(argparse.Namespace(root=a.root, id=a.show, lang=a.lang))
+        if a.check:
+            return run_health_check(a.root, lang=a.lang)
+        if a.archive:
+            return run_archive(a.root, a.archive, lang=a.lang)
+    except TimeoutError:
+        lg = T.resolve_lang(a.lang)
+        print(T.tr(lg, "⚠ 记忆树忙，请稍后重试", "⚠ Memory tree busy, please retry shortly"))
+        return 1
+    return run_step(a.root, q=a.q, note=a.note, refs=a.ref, used=a.used, force_decay=a.force_decay, parent=a.parent, lang=a.lang)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

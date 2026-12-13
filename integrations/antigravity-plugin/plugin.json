@@ -1,0 +1,13 @@
+{
+  "name": "memory-anywhere",
+  "displayName": "Memory Anywhere",
+  "version": "1.0.0",
+  "description": "Zero-dependency, pointer-first cross-client memory tree: single-command stepper + stdio MCP server.",
+  "license": "MIT",
+  "author": {
+    "name": "Aenyxis",
+    "url": "https://github.com/Aenyxis"
+  },
+  "homepage": "https://github.com/Aenyxis/memory-anywhere",
+  "repository": "https://github.com/Aenyxis/memory-anywhere"
+}

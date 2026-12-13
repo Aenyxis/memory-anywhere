@@ -1,0 +1,48 @@
+---
+name: memory-anywhere
+description: >-
+  Use when calling the local Memory Anywhere cross-client memory tree
+  (`step.py` or MCP `memory_step`) to recall past cross-project lessons,
+  paths, or constraints, or to commit reusable conclusions. Trigger on
+  explicit mentions of memory-anywhere / 记忆树, or before/after non-trivial
+  cross-project tasks.
+---
+
+# Memory Anywhere Stepper Skill
+
+> Replace `<MEMORY_ANYWHERE_DIR>` with the repo path and `<DATA_DIR>` with a local data folder outside git (e.g. `~/.memory-anywhere`, or set `MEMORY_ANYWHERE_ROOT`). Output language defaults to `--lang auto` (follows chat language; override via `--lang en|zh` or `MEMORY_ANYWHERE_LANG`). Zero client hooks required; works via MCP (`memory_step` / `memory_show` / `memory_view`) or CLI (`step.py`). In sandboxed sessions (e.g. DeepSeek Harness default `workspace-write`) where CLI writes outside the workspace are blocked, prefer MCP `memory_step` (read-only CLI commands still fall back cleanly).
+
+## Daily Usage
+
+```bash
+# 1. Start / switch topic (recall only: <=2 core + 1 cross-branch/cold)
+python "<MEMORY_ANYWHERE_DIR>/step.py" "topic risk_keyword"
+
+# 2. Next stage (commit previous + recall next in 1 atomic step)
+python "<MEMORY_ANYWHERE_DIR>/step.py" "next topic" -n "Title: 1-2 sentence takeaway" -r "/abs/path/or/work/file.md" -u "old_id"
+
+# 3. Update an existing node (prefix with n-xxxx; use "+..." or "补充：..." to append, otherwise replace)
+python "<MEMORY_ANYWHERE_DIR>/step.py" "next topic" -n "n-0004 +also re-run --import after adding autoload"
+
+# 4. Wrap up only (omit query; omit -n if nothing new; optional [kw1,kw2] at end of -n)
+python "<MEMORY_ANYWHERE_DIR>/step.py" -n "Title: takeaway [kw1,kw2]" -r "/path/to/file" -u "old_id"
+python "<MEMORY_ANYWHERE_DIR>/step.py" -u "old_id"
+
+# 5. Specify or fix parent node anytime
+python "<MEMORY_ANYWHERE_DIR>/step.py" -n "n-0012" -p n-0047
+
+# 6. Maintenance (dashboard / inspect node / health check / tidy)
+python "<MEMORY_ANYWHERE_DIR>/step.py" --view
+python "<MEMORY_ANYWHERE_DIR>/step.py" --show n-0001
+python "<MEMORY_ANYWHERE_DIR>/step.py" --check
+python "<MEMORY_ANYWHERE_DIR>/step.py" --archive n-0012
+python "<MEMORY_ANYWHERE_DIR>/step.py" --print-config
+python "<MEMORY_ANYWHERE_DIR>/step.py" --tidy [--apply | undo]
+```
+
+## Boundaries
+
+- Store only **cross-client / cross-project reusable** takeaways: (1) root causes & pitfalls, (2) user hard constraints, (3) reusable environment paths / commands / interface contracts. Leave project-local progress to native client memory.
+- Keep summaries concise (1–2 sentences). Appending past 300 chars automatically moves the old summary to `work/notes/<id>.md` and links it as a `ref`.
+- Skip on follow-ups in the same topic and casual chat; do not append memory banners to user replies.
+- Run `step.py --tidy` in a separate session only when `🌿 [Tidy Suggested]` / `🌿 [建议整理]` appears.

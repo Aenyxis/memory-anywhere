@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "memory-anywhere": {
+      "command": "python",
+      "args": [
+        "-B",
+        "/abs/path/to/memory-anywhere/mcp_server.py",
+        "--root",
+        "/abs/path/to/.memory-anywhere"
+      ]
+    }
+  }
+}
