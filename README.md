@@ -12,6 +12,9 @@
 > **Tested on**: **Claude Code, DeepSeek Harness (`dsh`), Antigravity, QwenWork, WorkBuddy, Gemini CLI**.  
 > **Theoretically compatible (not individually tested)**: Claude Desktop, Cursor, Codex, Windsurf, Cline, ZCode, and any standard stdio MCP / CLI agent — if you hit a client quirk or have a dedicated integration recipe, please open an issue or PR!
 
+> [!IMPORTANT]
+> **Not a task tracker or daily logbook**: Memory Anywhere is built to distill **cross-project reusable experience** (root causes, hard constraints, architectural patterns, environment setups, path contracts). **Do not use it to log task progress, step-by-step checklists, or "what I did today" ledgers** — progress already lives in your repo and git history; keeping the tree strictly to reusable takeaways is what keeps recall sharp and token cost low.
+
 ---
 
 ## Why Memory Anywhere?
@@ -38,81 +41,6 @@ Most AI memory tools fall into one of three traps: (1) dumping thousands of toke
    Reentrant cross-platform file locking (`msvcrt` on Windows / `fcntl` on POSIX + thread lock) keeps multi-session and subagent writes safe. Every commit renders a human-readable `memory/TREE.md`, and `tidy.py` detects duplicates, misplacements, wide branches, stale parent summaries, keyword bloat, and deep chains — with automatic backups and 1-command `undo`.
 5. **Fresh-Session Relay Over Marathon Chats (Prevent Attention Drift)**  
    Long conversations inevitably dilute an agent's attention, inflate token cost, and increase hallucination or forgotten rules. Memory Anywhere is explicitly designed around **frequent fresh windows per milestone**: commit durable takeaways + `refs` pointers as you finish each stage, then open a clean new window and let `step` / `memory_step` restore the exact conclusions and file pointers with 100% fresh attention.
-
----
-
-## How `step` Works (Workflow & Internals)
-
-### 1. The Two-Action Relay Loop
-
-`step.py` (and MCP `memory_step`) drops the old "wait until wrap-up" habit in favor of two simple atomic actions: **recall on a new topic (`query`)**, and **checkpoint immediately at each milestone (`note` + `refs`)** — combined into one call whenever both happen in the same turn.
-
-```mermaid
-flowchart TD
-    Start(["Start / New Window"]) --> Recall["1. Recall Only<br/>query='topic risk_keywords'"]
-    Recall --> Work["Execute Task"]
-    Work --> Next{"Turn outcome?"}
-
-    Next -.->|"Nothing new · follow-up / chitchat"| Work
-    Next -->|"Nothing new · switch topic"| Recall
-    Next ==>|"Milestone · same topic"| Save["2. Checkpoint Only<br/>note + refs + used"]
-    Next ==>|"Milestone · next topic"| Both["3. Checkpoint + Recall (Relay)<br/>note + refs + used + query"]
-
-    Save --> EndOrCont{"Continue or fresh window?"}
-    EndOrCont -.->|"Continue current task"| Work
-    EndOrCont -->|"Wrap up / fresh-window handoff"| End(["End Session"])
-
-    Both ==>|"Enter next task with recalled context"| Work
-```
-
-### 2. Single-Lock Atomic Pipeline
-
-Each `step` / `memory_step` call executes in a single critical section:
-
-1. **Lock & Read-Only Fallback**: Acquires a reentrant cross-platform file lock (`msvcrt` / `fcntl` + thread lock). Read-only queries automatically fall back to lockless read if the data directory is not writable in a sandbox.
-2. **Commit Stage (when `note` or `used` is provided)**:
-   - Splits `Title: summary [kw1,kw2]` (or updates `n-xxxx` via replace / `+` append, automatically following `merged_into` if a node was merged during tidy).
-   - Auto-parents with anti-chain depth cap (`≤3` levels; deep leaves attach as siblings; reparent anytime via `-p`).
-   - Automatically spills summaries appended past `300` chars into `work/notes/<id>.md` and links it as a `ref`.
-   - Applies heat boost (new node `+3`, `used` nodes reinforced, direct parent `+1` only), builds co-use edges (`links`), accumulates time-proportional decay (one step per elapsed 6h, at least one on a calendar-day change, capped at 30 per commit), atomically writes `memory/tree.json`, and renders `memory/TREE.md`. Optional `valid_until` marks time-limited nodes; expired nodes are flagged but never auto-deleted.
-3. **3-Zone Recall & Stateless Relay Baton**:
-   - When `query` is provided, tokenizes multi-angle query terms, scores node metadata + local `refs` body fallback, and returns **≤3 core hits + 1 cross-branch association or neglected cold node**.
-   - Verifies and issues a 3-segment stateless `baton` (`-b` / `baton`, zero extra local files, naturally safe for multi-window and subagent fan-out; salt includes `root_uid`, `root.created`, and `tidy_ver` so old-window batons auto-refresh after tidy or tree replacement). Normal turns stay quiet (with a 1-line `Reminder(s6):` every 6 steps); an invalid/stale baton or a missing baton on write injects a compact `Recalibrate:` or `Refresh:` (a fresh recall without a baton just issues `s1`), followed by a state-aware `Next:` line and `Tidy suggested:` only when thresholds are exceeded.
-
-### 3. Stateless Relay Baton (Zero-Hook Anti-Drift)
-
-Long conversations suffer from **Lost-in-the-Middle** attention decay: early system rules get buried under code and logs, causing agents to drift into logging task progress or dropping tool habits. Memory Anywhere solves this **without client hooks or session files** via a compact 3-segment self-validating baton carried in each window's own context:
-
-```text
-s<step>.<b36_min>.<4-hex-sig>    # e.g. s2.1k9f.a4c2 (~12 chars, 2–3 tokens)
-```
-
-- **`s<step>`**: Consecutive relay step counter (`s1` → `s2` → ...), isolated per window/subagent because the server stores no session state.
-- **`<b36_min>`**: Base-36 minute timestamp (since `2024-01-01 UTC`) for idle/overnight detection.
-- **`<4-hex-sig>`**: 4-hex SHA-256 tag salted with `root_uid` + `root.created` + `tidy_ver` — catches LLM hallucinations/truncation and auto-invalidates stale windows after `tidy.py` restructures, `undo`, or a tree/data-root swap.
-
-**Tiered Fail-Open Recalibration** (never blocks reads or writes; injects reminders right at the end of tool output where LLM attention is highest):
-
-| Signal | Trigger | Action |
-| :--- | :--- | :--- |
-| **Normal (`ok`)** | Valid baton, non-periodic step | Quiet 1-line `Next:` with next `baton` |
-| **Periodic (`remind`)** | Every 6 consecutive steps (`s6`, `s12`, …) | 1-line `Reminder(s6):` to counter long-context drift |
-| **Idle / Cross-day (`stale`)** | Gap ≥ 60 min or calendar day changed | `Refresh:` (re-verify disk files) + reset to `s1` |
-| **Invalid / Dropped (`calibrate`)** | Missing baton on write, bad sig, or `tidy_ver` changed | 2-line `Recalibrate:` (re-anchor core rules) + reset to `s1` |
-
-Paired with **`merged_into` auto-following**, any old window referencing a node ID merged during `tidy.py merge` is transparently redirected to the surviving target node.
-
-### 4. Fresh-Window Handoff (Why Fresh Sessions Produce Higher Quality)
-
-A 30–50 turn marathon chat fills the context window with stale stack traces, superseded diffs, and diluted instructions — causing models to forget early rules or confuse old code versions with current files. Opening a **fresh window** with Memory Anywhere often delivers **higher-quality continuity**: the new session starts with 100% clean attention, pulls only the distilled takeaways via `memory_step`, and reads the latest source of truth directly from disk via `refs`.
-
-When a long session gets crowded mid-task and you want to hand off cleanly without losing in-progress state:
-
-1. **Write a short handoff checklist** in the current window (e.g. `TODO.md` or `work/notes/handoff.md` listing *Done / Remaining / Key file paths / Pitfalls*) and commit a pointer node via `memory_step(note="...", refs=["path/to/handoff.md"])`.
-2. **Open a fresh window** with concrete project/task keywords (no need to mention `memory_step` — concrete keywords automatically trigger recall; just avoid opening with a bare `"continue"`):
-   ```text
-   Continue <project / task keywords>: check the handoff checklist and latest files first, then proceed with the next unfinished item.
-   ```
 
 ---
 
@@ -274,6 +202,81 @@ Or copy the ready-to-edit bundle at [integrations/dsh-bundle/](integrations/dsh-
 ### Option B: CLI + 5-Rule Global Prompt
 
 Append the 5-rule block from [GLOBAL_PROMPT.md](GLOBAL_PROMPT.md) to your client's global instructions (`~/.claude/CLAUDE.md`, `$DSH_HOME/AGENTS.md` / `~/.dsh/AGENTS.md`, `~/.zcode/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.codebuddy/rules/`, `~/.qwenworkcn/awareness/main/AGENTS.md`, Cursor User Rules, etc.), or install the skill from [skills/memory-anywhere/SKILL.md](skills/memory-anywhere/SKILL.md) (DeepSeek Harness: `~/.dsh/skills/memory-anywhere/SKILL.md`; OpenCode / compatible clients: `~/.agents/skills/memory-anywhere/SKILL.md`).
+
+---
+
+## How `step` Works (Workflow & Internals)
+
+### 1. The Two-Action Relay Loop
+
+`step.py` (and MCP `memory_step`) drops the old "wait until wrap-up" habit in favor of two simple atomic actions: **recall on a new topic (`query`)**, and **checkpoint immediately at each milestone (`note` + `refs`)** — combined into one call whenever both happen in the same turn.
+
+```mermaid
+flowchart TD
+    Start(["Start / New Window"]) --> Recall["1. Recall Only<br/>query='topic risk_keywords'"]
+    Recall --> Work["Execute Task"]
+    Work --> Next{"Turn outcome?"}
+
+    Next -.->|"Nothing new · follow-up / chitchat"| Work
+    Next -->|"Nothing new · switch topic"| Recall
+    Next ==>|"Milestone · same topic"| Save["2. Checkpoint Only<br/>note + refs + used"]
+    Next ==>|"Milestone · next topic"| Both["3. Checkpoint + Recall (Relay)<br/>note + refs + used + query"]
+
+    Save --> EndOrCont{"Continue or fresh window?"}
+    EndOrCont -.->|"Continue current task"| Work
+    EndOrCont -->|"Wrap up / fresh-window handoff"| End(["End Session"])
+
+    Both ==>|"Enter next task with recalled context"| Work
+```
+
+### 2. Single-Lock Atomic Pipeline
+
+Each `step` / `memory_step` call executes in a single critical section:
+
+1. **Lock & Read-Only Fallback**: Acquires a reentrant cross-platform file lock (`msvcrt` / `fcntl` + thread lock). Read-only queries automatically fall back to lockless read if the data directory is not writable in a sandbox.
+2. **Commit Stage (when `note` or `used` is provided)**:
+   - Splits `Title: summary [kw1,kw2]` (or updates `n-xxxx` via replace / `+` append, automatically following `merged_into` if a node was merged during tidy).
+   - Auto-parents with anti-chain depth cap (`≤3` levels; deep leaves attach as siblings; reparent anytime via `-p`).
+   - Automatically spills summaries appended past `300` chars into `work/notes/<id>.md` and links it as a `ref`.
+   - Applies heat boost (new node `+3`, `used` nodes reinforced, direct parent `+1` only), builds co-use edges (`links`), accumulates time-proportional decay (one step per elapsed 6h, at least one on a calendar-day change, capped at 30 per commit), atomically writes `memory/tree.json`, and renders `memory/TREE.md`. Optional `valid_until` marks time-limited nodes; expired nodes are flagged but never auto-deleted.
+3. **3-Zone Recall & Stateless Relay Baton**:
+   - When `query` is provided, tokenizes multi-angle query terms, scores node metadata + local `refs` body fallback, and returns **≤3 core hits + 1 cross-branch association or neglected cold node**.
+   - Verifies and issues a 3-segment stateless `baton` (`-b` / `baton`, zero extra local files, naturally safe for multi-window and subagent fan-out; salt includes `root_uid`, `root.created`, and `tidy_ver` so old-window batons auto-refresh after tidy or tree replacement). Normal turns stay quiet (with a 1-line `Reminder(s6):` every 6 steps); an invalid/stale baton or a missing baton on write injects a compact `Recalibrate:` or `Refresh:` (a fresh recall without a baton just issues `s1`), followed by a state-aware `Next:` line and `Tidy suggested:` only when thresholds are exceeded.
+
+### 3. Stateless Relay Baton (Zero-Hook Anti-Drift)
+
+Long conversations suffer from **Lost-in-the-Middle** attention decay: early system rules get buried under code and logs, causing agents to drift into logging task progress or dropping tool habits. Memory Anywhere solves this **without client hooks or session files** via a compact 3-segment self-validating baton carried in each window's own context:
+
+```text
+s<step>.<b36_min>.<4-hex-sig>    # e.g. s2.1k9f.a4c2 (~12 chars, 2–3 tokens)
+```
+
+- **`s<step>`**: Consecutive relay step counter (`s1` → `s2` → ...), isolated per window/subagent because the server stores no session state.
+- **`<b36_min>`**: Base-36 minute timestamp (since `2024-01-01 UTC`) for idle/overnight detection.
+- **`<4-hex-sig>`**: 4-hex SHA-256 tag salted with `root_uid` + `root.created` + `tidy_ver` — catches LLM hallucinations/truncation and auto-invalidates stale windows after `tidy.py` restructures, `undo`, or a tree/data-root swap.
+
+**Tiered Fail-Open Recalibration** (never blocks reads or writes; injects reminders right at the end of tool output where LLM attention is highest):
+
+| Signal | Trigger | Action |
+| :--- | :--- | :--- |
+| **Normal (`ok`)** | Valid baton, non-periodic step | Quiet 1-line `Next:` with next `baton` |
+| **Periodic (`remind`)** | Every 6 consecutive steps (`s6`, `s12`, …) | 1-line `Reminder(s6):` to counter long-context drift |
+| **Idle / Cross-day (`stale`)** | Gap ≥ 60 min or calendar day changed | `Refresh:` (re-verify disk files) + reset to `s1` |
+| **Invalid / Dropped (`calibrate`)** | Missing baton on write, bad sig, or `tidy_ver` changed | 2-line `Recalibrate:` (re-anchor core rules) + reset to `s1` |
+
+Paired with **`merged_into` auto-following**, any old window referencing a node ID merged during `tidy.py merge` is transparently redirected to the surviving target node.
+
+### 4. Fresh-Window Handoff (Why Fresh Sessions Produce Higher Quality)
+
+A 30–50 turn marathon chat fills the context window with stale stack traces, superseded diffs, and diluted instructions — causing models to forget early rules or confuse old code versions with current files. Opening a **fresh window** with Memory Anywhere often delivers **higher-quality continuity**: the new session starts with 100% clean attention, pulls only the distilled takeaways via `memory_step`, and reads the latest source of truth directly from disk via `refs`.
+
+When a long session gets crowded mid-task and you want to hand off cleanly without losing in-progress state:
+
+1. **Write a short handoff checklist** in the current window (e.g. `TODO.md` or `work/notes/handoff.md` listing *Done / Remaining / Key file paths / Pitfalls*) and commit a pointer node via `memory_step(note="...", refs=["path/to/handoff.md"])`.
+2. **Open a fresh window** with concrete project/task keywords (no need to mention `memory_step` — concrete keywords automatically trigger recall; just avoid opening with a bare `"continue"`):
+   ```text
+   Continue <project / task keywords>: check the handoff checklist and latest files first, then proceed with the next unfinished item.
+   ```
 
 ---
 
