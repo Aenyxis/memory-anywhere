@@ -22,10 +22,14 @@
 
 - **Compact 3-zone retrieval (≤4 results)**: Up to **3 Core** hits (metadata scoring with cached tokenization + weak-angle local `refs` body fallback) + **1 Cross-Branch Association / Cold** hit (1–2 hops along co-use & manual links, ranked by edge strength + multi-core triangulation + query relevance + mild parent/child & hub dampening + cross-trunk boost, yielding to relevant cold nodes over weak zero-match edges), stamped with `YYYY-MM-DD` updated dates and ending with a 1-line `Next:` / `下一步:` syntax hint.
 - **Anti-chain auto-parenting**: Weighted toward title/keywords (weak summary weight), boosted by `-u` used nodes and their ancestors; deep leaves (depth ≥ 3) attach as siblings; auto-parenting caps at depth 3.
-- **Direct-parent heat propagation & cooled decay**: Used nodes gain `+3` (`used+1`), direct parent gains `+1` (deduplicated per round, soft cap `30`). Global `-1` decay (floor `0`, `pin` floor `3`, skipping nodes newly added or reinforced in the same round) runs at most once every **6 hours** or across calendar days (`--force-decay` overrides).
+- **Direct-parent heat propagation & time-proportional decay**: Used nodes gain `+3` (`used+1`), direct parent gains `+1` (deduplicated per round, soft cap `30`). Global `-1` decay accumulates per elapsed **6 hours** (at least one step across calendar days, capped at 30 steps per commit; floor `0`, `pin` floor `3`, skipping nodes newly added, used, or their direct parent in the same round; `--force-decay` overrides).
 - **Summary overflow guard**: Appending past 300 chars automatically spills the prior summary into `work/notes/<id>.md` (attached as a `ref`, still searchable via body fallback) and caps explicit keyword updates at 12.
-- **Stateless 3-segment relay baton & `merged_into` following**: Each `step` / `memory_step` call verifies and issues `s<step>.<b36_min>.<4-hex-sig>` (zero extra state files; safe for multi-window & subagent concurrency; salt includes `tidy_ver`). A missing baton on write, an invalid baton, or a stale baton triggers a compact `Recalibrate:` or `Refresh:` (and every 6 consecutive steps emits a 1-line `Reminder(s6):`) without blocking execution; a first recall with no baton simply issues `s1`. Updates/used/parent references automatically follow `merged_into` after tidy merges.
+- **Validity dates & revision history**: Nodes may carry `valid_until` (`YYYY-MM-DD`); expired nodes are flagged `[已过期]` / `[EXPIRED]` on recall and in `show`/`tidy` but are never auto-deleted. Replacing a summary (via CLI/step) or merging nodes appends the pre-change snapshot to `memory/revisions/<id>.jsonl`, shown in `show` history.
+- **Archived-parent safety**: Archiving a parent re-parents active children to its parent (never leaving active nodes under a hidden archived subtree); attaching to archived parents is rejected and `--check` reports such bad states.
+- **Stateless 3-segment relay baton & `merged_into` following**: Each `step` / `memory_step` call verifies and issues `s<step>.<b36_min>.<4-hex-sig>` (zero extra state files; safe for multi-window & subagent concurrency; salt includes `root_uid`, `root.created`, and `tidy_ver`). A missing baton on write, an invalid baton, or a stale baton triggers a compact `Recalibrate:` or `Refresh:` (and every 6 consecutive steps emits a 1-line `Reminder(s6):`) without blocking execution; a first recall with no baton simply issues `s1`. Updates/used/parent references automatically follow `merged_into` after tidy merges; `show` follows the redirect too.
+- **Dual-era MCP server**: keeps legacy `initialize` for existing clients and implements MCP 2026-07-28 stateless requests (`server/discover`, per-request `_meta` protocol version, `resultType`/cache hints) with compact `instructions` embedded in initialize/discover results. Read-only tools do not create directories or lock files.
 - **Cross-platform concurrent file lock**: Reentrant `tree.tree_lock()` (Windows `msvcrt` / POSIX `fcntl` + thread lock) protects single-pass read/commit/query/write across concurrent sessions and subagents.
+- **Diagnostics**: `step.py --stats` summarizes `events.jsonl` (query hit rate, baton states, most used/recalled); `step.py --explain-query "..."` shows per-angle scoring, body fallback, heat bonus and final selection; `bench/run_bench.py --check` is a deterministic retrieval regression gate.
 
 ---
 
@@ -37,6 +41,8 @@ Only when output shows `Tidy suggested:` / `建议整理:` (≥30 new nodes sinc
 python step.py --tidy           # Read-only report (duplicates, misplacements, wide branches, stale summaries, kw bloat, deep chains)
 python step.py --tidy merge <keep> <drop>
 python step.py --tidy move  <id> --to <parent>
-python step.py --tidy --apply   # Auto-backup, archive dormant leaves, decay & prune weak associations
+python step.py --tidy --apply   # Auto-backup, archive dormant leaves (>=30 rounds or >=30 days), decay & prune weak associations
 python step.py --tidy undo      # Instant rollback to latest backup
+python step.py --stats          # Event/recall/baton statistics
+python step.py --explain-query "topic risk_term"   # Explain scoring & selection
 ```

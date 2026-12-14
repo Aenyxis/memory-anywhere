@@ -145,6 +145,7 @@ def paths(root=None):
         "tree": os.path.join(mem, "tree.json"),
         "md": os.path.join(mem, "TREE.md"),
         "events": os.path.join(mem, "events.jsonl"),
+        "revisions": os.path.join(mem, "revisions"),
     }
 
 
@@ -152,6 +153,7 @@ def make_empty_tree():
     ts = today_str()
     return {
         "version": 1,
+        "root_uid": os.urandom(8).hex(),
         "round": 0,
         "next_id": 1,
         "root": "root",
@@ -196,25 +198,40 @@ def mk_temp_dir(prefix="memanywhere_"):
     raise FileExistsError("无法创建唯一临时目录: %s" % base)
 
 
+def _read_tree_file(p):
+    with io.open(p["tree"], "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _with_root_uid(data, root_path):
+    if not data.get("root_uid"):
+        data["root_uid"] = "legacy-" + hashlib.sha256(root_path.encode("utf-8")).hexdigest()[:16]
+    return data
+
+
 def load_tree(root=None, readonly=False):
     p = paths(root)
-    try:
-        with tree_lock(root):
-            if not os.path.isfile(p["tree"]):
-                if readonly:
-                    return make_empty_tree()
-                data = make_empty_tree()
-                save_tree(data, root=root)
-                return data
-            with io.open(p["tree"], "r", encoding="utf-8") as f:
-                return json.load(f)
-    except PermissionError:
-        if not readonly:
-            raise
+    if readonly:
+        # Read-only callers must not create memory/ or .lock as a side effect.
         if not os.path.isfile(p["tree"]):
             return make_empty_tree()
-        with io.open(p["tree"], "r", encoding="utf-8") as f:
-            return json.load(f)
+        lock_path = os.path.join(p["mem"], ".lock")
+        if os.path.isfile(lock_path):
+            try:
+                with tree_lock(root):
+                    return _with_root_uid(_read_tree_file(p), p["root"])
+            except PermissionError:
+                pass
+        try:
+            return _with_root_uid(_read_tree_file(p), p["root"])
+        except FileNotFoundError:
+            return make_empty_tree()
+    with tree_lock(root):
+        if not os.path.isfile(p["tree"]):
+            data = make_empty_tree()
+            save_tree(data, root=root)
+            return data
+        return _with_root_uid(_read_tree_file(p), p["root"])
 
 
 @contextlib.contextmanager
@@ -273,8 +290,18 @@ def tree_lock(root=None, timeout=5.0):
             f.close()
 
 
+def _stderr_warn(msg):
+    """Best-effort warning on stderr; derived-file failures must stay non-fatal."""
+    try:
+        sys.stderr.write(msg + "\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
 def save_tree(data, root=None, rebuild_md=True):
     p = paths(root)
+    _with_root_uid(data, p["root"])
     os.makedirs(p["mem"], exist_ok=True)
     tmp = "%s.tmp.%d.%d" % (p["tree"], os.getpid(), threading.get_ident())
     with io.open(tmp, "w", encoding="utf-8", newline="\n") as f:
@@ -296,16 +323,22 @@ def save_tree(data, root=None, rebuild_md=True):
             pass
         raise
     if rebuild_md:
-        render_markdown(data, root=root)
+        try:
+            render_markdown(data, root=root)
+        except OSError as e:
+            _stderr_warn("⚠ TREE.md render failed (tree.json committed): %s" % e)
 
 
 def log_event(ev, root=None):
     p = paths(root)
-    os.makedirs(p["mem"], exist_ok=True)
-    row = {"ts": now_iso()}
-    row.update(ev)
-    with io.open(p["events"], "a", encoding="utf-8", newline="\n") as f:
-        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    try:
+        os.makedirs(p["mem"], exist_ok=True)
+        row = {"ts": now_iso()}
+        row.update(ev)
+        with io.open(p["events"], "a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError as e:
+        _stderr_warn("⚠ events.jsonl append failed: %s" % e)
 
 
 def read_events(root=None):
@@ -323,6 +356,81 @@ def read_events(root=None):
             except ValueError:
                 continue
     return out
+
+
+def normalize_valid_until(raw):
+    """Normalize an optional YYYY-MM-DD validity end date; return (value, error)."""
+    s = (raw or "").strip()
+    if not s:
+        return "", ""
+    try:
+        d = datetime.date.fromisoformat(s[:10])
+        return d.isoformat(), ""
+    except ValueError:
+        return "", s
+
+
+def is_expired(node, today=None):
+    vu = str((node or {}).get("valid_until") or "").strip()
+    if not vu:
+        return False
+    return vu[:10] < (today or today_str())
+
+
+_REV_FIELDS = (
+    "id", "parent", "title", "keywords", "summary", "refs", "status", "origin",
+    "pin", "expires_when", "valid_until", "created", "updated", "last_used", "score", "used",
+)
+
+
+def node_snapshot(node):
+    """Return a JSON-serializable snapshot of fields worth keeping in revision history."""
+    out = {}
+    for k in _REV_FIELDS:
+        if k not in node:
+            continue
+        v = node.get(k)
+        if isinstance(v, list):
+            v = list(v)
+        elif isinstance(v, dict):
+            v = dict(v)
+        out[k] = v
+    return out
+
+
+def record_revision(root, nid, snapshot, reason, extra=None):
+    """Append a pre-change snapshot to memory/revisions/<id>.jsonl (best effort)."""
+    p = paths(root)
+    try:
+        os.makedirs(p["revisions"], exist_ok=True)
+        row = {"ts": now_iso(), "id": nid, "reason": reason, "snapshot": snapshot}
+        if extra:
+            row["extra"] = extra
+        with io.open(os.path.join(p["revisions"], nid + ".jsonl"), "a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError as e:
+        _stderr_warn("⚠ revision history write failed: %s" % e)
+
+
+def read_revisions(root, nid, limit=5):
+    p = paths(root)
+    fp = os.path.join(p["revisions"], nid + ".jsonl")
+    if not os.path.isfile(fp):
+        return []
+    out = []
+    try:
+        with io.open(fp, "r", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    out.append(json.loads(ln))
+                except ValueError:
+                    continue
+    except OSError:
+        return []
+    return out[-limit:] if limit else out
 
 
 # ---------- 树结构辅助 ----------
@@ -386,6 +494,37 @@ def resolve_merged(nodes, nid, root_id="root"):
         seen.add(nxt)
         cur = nxt
     return cur, (cur != orig)
+
+
+def merged_into_cycle(nodes, nid, root_id="root"):
+    """检测 merged_into 链是否存在环（用于合并前校验与健康检查）。"""
+    cur = (nid or "").strip().lower()
+    seen = set()
+    while cur in nodes and nodes[cur].get("merged_into"):
+        if cur in seen:
+            return True
+        seen.add(cur)
+        nxt = str(nodes[cur].get("merged_into") or "").strip().lower()
+        if not nxt or nxt == root_id or nxt not in nodes:
+            return False
+        cur = nxt
+    return False
+
+
+def promote_children(data, nid):
+    """Before archiving a node, re-parent its active children to its own parent (or root)."""
+    nodes = data.get("nodes", {})
+    root_id = data.get("root", "root")
+    n = nodes.get(nid) or {}
+    parent = n.get("parent")
+    if (not parent or parent == nid or parent not in nodes
+            or nodes[parent].get("status") == "archived"):
+        parent = root_id
+    kids = [cid for cid, c in nodes.items()
+            if c.get("parent") == nid and c.get("status") != "archived"]
+    for cid in kids:
+        nodes[cid]["parent"] = parent
+    return kids, parent
 
 
 def path_str(data, nid):
@@ -598,6 +737,8 @@ def render_markdown(data, root=None):
     def emit(nid, indent):
         n = nodes[nid]
         if n.get("status") == "archived":
+            for cid in cmap.get(nid, []):
+                emit(cid, indent)
             return
         badges = []
         if n.get("pin"):
@@ -732,6 +873,8 @@ def cmd_view(a):
                 return
             n = nodes[nid]
             if n.get("status") == "archived":
+                for cid in cmap.get(nid, []):
+                    walk(cid, d)
                 return
             tag = "[EXT]" if n.get("origin") == "external" else ("[PIN]" if n.get("pin") else "")
             kids = [c for c in cmap.get(nid, []) if nodes[c].get("status") != "archived"]
@@ -775,6 +918,23 @@ def cmd_view(a):
     return 0
 
 
+def _has_angle(text, ang):
+    """ASCII 查询角度按词边界匹配，避免 AI ⊂ Email / build ⊂ Rebuild；CJK 保持子串匹配。"""
+    if not text or not ang:
+        return False
+    if _RE_CJK.search(ang):
+        return ang in text
+    return re.search(r"(?<![a-z0-9_])" + re.escape(ang) + r"(?![a-z0-9_])", text) is not None
+
+
+def _count_angle(text, ang):
+    if not text or not ang:
+        return 0
+    if _RE_CJK.search(ang):
+        return text.count(ang)
+    return len(re.findall(r"(?<![a-z0-9_])" + re.escape(ang) + r"(?![a-z0-9_])", text))
+
+
 def _kw_match(ang, k):
     """关键词匹配: 完全相等最强; 子串仅在较短一方足够「有信息量」时成立(防 AI ⊂ AI味 误伤)。"""
     if ang == k:
@@ -802,7 +962,7 @@ def _score_candidates(candidates, angles):
                 scores.append(0.0)
                 continue
             s = 0.0
-            if len(ang) >= 2 and ang in title:
+            if len(ang) >= 2 and _has_angle(title, ang):
                 s += 4.0
             if kws:
                 best_k = 0.0
@@ -813,7 +973,7 @@ def _score_candidates(candidates, angles):
                         if best_k >= 3.5:
                             break
                 s += best_k
-            if len(ang) >= 2 and ang in summ:
+            if len(ang) >= 2 and _has_angle(summ, ang):
                 s += 2.0
             if s == 0.0 and ang_toks:
                 if n_toks is None:
@@ -874,7 +1034,7 @@ def body_hits(root, cand_nodes, angles):
                     cache[full] = ""
             text = cache[full]
             for ang in angles:
-                c = text.count(ang)
+                c = _count_angle(text, ang)
                 if c:
                     sc += min(3.0, 1.5 + 0.3 * c)
                     if ang not in hit:
@@ -1021,6 +1181,65 @@ def search_compact(data, root, angles, n_core=3, n_extra=1):
     return picked, (not core)
 
 
+def explain_compact(data, root, angles, n_core=3, n_extra=1):
+    """Explain recall scoring: per-angle scores, body fallback, heat bonus and final selection."""
+    nodes = data.get("nodes", {})
+    root_id = data.get("root", "root")
+    candidates = [n for nid, n in nodes.items()
+                  if nid != root_id and n.get("status") != "archived"]
+    if not candidates or not angles:
+        return {"angles": angles, "weak_angles": [], "rows": [], "results": [], "weak": True}
+    per = _score_candidates(candidates, angles)
+    weak_angles = [ang for i, ang in enumerate(angles)
+                   if max(v[i] for v in per.values()) < STRONG_HIT]
+    body = body_hits(root, candidates, weak_angles) if weak_angles else {}
+    rows = []
+    for n in candidates:
+        vals = per.get(n["id"], [])
+        ms = sum(vals)
+        b = body.get(n["id"])
+        if b:
+            ms += b[0]
+        heat_bonus = HEAT_W * min(int(n.get("score", 0)), 20)
+        if ms > 0:
+            rows.append({
+                "id": n["id"],
+                "title": n.get("title", ""),
+                "per_angle": vals,
+                "body": b[0] if b else 0.0,
+                "body_angles": b[1] if b else [],
+                "heat_bonus": heat_bonus,
+                "total": ms + heat_bonus,
+            })
+    rows.sort(key=lambda x: (-x["total"], -int((nodes.get(x["id"]) or {}).get("score", 0)), x["id"]))
+    results, weak = search_compact(data, root, angles, n_core=n_core, n_extra=n_extra)
+    return {"angles": angles, "weak_angles": weak_angles, "rows": rows, "results": results, "weak": weak}
+
+
+def cmd_explain(a):
+    data = load_tree(a.root, readonly=True)
+    angles = parse_query(a.q)
+    lg = resolve_lang(getattr(a, "lang", None), text=a.q, data=data)
+    if not angles:
+        print(tr(lg, "✗ 需要查询词", "✗ Query required"))
+        return 1
+    ex = explain_compact(data, a.root, angles)
+    print(tr(lg, "== 查询解释: %s ==", "== Query Explain: %s ==") % " / ".join(angles))
+    print(tr(lg, "弱角度(触发正文兜底): %s", "Weak angles (body fallback): %s") % (
+        ", ".join(ex["weak_angles"]) or "-"))
+    for row in ex["rows"][:12]:
+        print(tr(lg,
+                 "  - `%s` %s | total=%.2f | per_angle=%s | body=%.2f(%s) | heat=%.2f",
+                 "  - `%s` %s | total=%.2f | per_angle=%s | body=%.2f(%s) | heat=%.2f") % (
+            row["id"], row["title"][:30], row["total"],
+            "/".join("%.1f" % x for x in row["per_angle"]),
+            row["body"], ",".join(row["body_angles"]) or "-", row["heat_bonus"]))
+    print(tr(lg, "最终入选:", "Final selection:"))
+    for kind, n, detail in ex["results"]:
+        print("  - [%s] `%s` %s | %s" % (kind, n["id"], n.get("title", "")[:30], detail))
+    return 0
+
+
 def cmd_query(a):
     data = load_tree(a.root, readonly=True)
     lg = resolve_lang(getattr(a, "lang", None), text=getattr(a, "q", ""), data=data)
@@ -1100,6 +1319,8 @@ def cmd_query(a):
     def fmt(n, extra=""):
         refs = ", ".join(n.get("refs") or []) or tr(lg, "(无链接)", "(no refs)")
         ex = (" | " + extra) if extra else ""
+        if is_expired(n):
+            ex += tr(lg, " [已过期]", " [EXPIRED]")
         if brief:
             return tr(lg, "  - `%s` (热:%d) **%s**%s\n    %s | 链接: %s",
                       "  - `%s` (score:%d) **%s**%s\n    %s | refs: %s") % (
@@ -1180,6 +1401,10 @@ def _cmd_add_locked(a):
     kws = parse_list(a.kw)
     summary = (a.summary or "").strip()
     title = (a.title or "").strip()
+    vu, vu_err = normalize_valid_until(getattr(a, "valid_until", ""))
+    if vu_err:
+        print(tr(lg, "✗ --valid-until 需为 YYYY-MM-DD: %s", "✗ --valid-until must be YYYY-MM-DD: %s") % vu_err)
+        return 1
     if not title or not summary:
         print(tr(lg, "✗ --title 与 --summary 必填", "✗ --title and --summary are required"))
         return 1
@@ -1189,6 +1414,9 @@ def _cmd_add_locked(a):
         par = suggest_parent(data, title, kws, summary)
     if par not in nodes:
         print(tr(lg, "✗ 父节点不存在: %s", "✗ Parent node not found: %s") % par)
+        return 1
+    if par != root_id and nodes[par].get("status") == "archived":
+        print(tr(lg, "✗ 父节点已归档，不能挂载: %s", "✗ Parent node is archived: %s") % par)
         return 1
 
     refs = [r.strip() for r in (a.ref or []) if r.strip()]
@@ -1214,6 +1442,7 @@ def _cmd_add_locked(a):
         "seen": 0,
         "used": 0,
         "expires_when": (a.expires or "").strip(),
+        "valid_until": vu,
         "created": ts,
         "updated": ts,
         "last_used": "",
@@ -1285,6 +1514,21 @@ def _cmd_update_locked(a):
     if redirected:
         print(tr(lg, "↳ `%s` 已并入 `%s`，自动更新至 `%s`", "↳ `%s` was merged into `%s`; updating `%s` instead") % (a.id, target_id, target_id))
     n = nodes[target_id]
+    promoted_kids, promoted_parent = [], ""
+    vu_provided = hasattr(a, "valid_until") and a.valid_until is not None
+    vu_new = None
+    if vu_provided:
+        vu_new, vu_err = normalize_valid_until(a.valid_until)
+        if vu_err:
+            print(tr(lg, "✗ --valid-until 需为 YYYY-MM-DD: %s", "✗ --valid-until must be YYYY-MM-DD: %s") % vu_err)
+            return 1
+    will_change = bool(
+        a.title or a.summary or a.status or a.origin
+        or getattr(a, "set_kw", None) is not None or a.add_kw or a.add_ref or a.add_link
+        or a.expires is not None or a.pin or a.unpin or vu_provided
+    )
+    if will_change:
+        record_revision(a.root, target_id, node_snapshot(n), "tree_update")
     if a.title:
         n["title"] = a.title.strip()
     if a.summary:
@@ -1293,6 +1537,8 @@ def _cmd_update_locked(a):
         if a.status not in VALID_STATUS:
             print(tr(lg, "✗ --status 无效", "✗ Invalid --status"))
             return 1
+        if a.status == "archived" and n.get("status") != "archived":
+            promoted_kids, promoted_parent = promote_children(data, target_id)
         n["status"] = a.status
     if a.origin:
         if a.origin not in VALID_ORIGIN:
@@ -1317,6 +1563,8 @@ def _cmd_update_locked(a):
                 n["links"].append(lk)
     if a.expires is not None:
         n["expires_when"] = a.expires.strip()
+    if vu_provided:
+        n["valid_until"] = vu_new
     if a.pin:
         n["pin"] = True
         n["score"] = max(3, int(n.get("score", 0)))
@@ -1327,6 +1575,9 @@ def _cmd_update_locked(a):
     save_tree(data, a.root, rebuild_md=True)
     log_event({"op": "update", "id": target_id, "status": n["status"]}, a.root)
     print(tr(lg, "✓ 已更新 `%s`: %s [%s]", "✓ Updated `%s`: %s [%s]") % (target_id, n["title"], n["status"]))
+    if promoted_kids:
+        print(tr(lg, "  ↳ 已把 %d 个活跃子节点改挂到 `%s`", "  ↳ Promoted %d active child(ren) to `%s`") % (
+            len(promoted_kids), promoted_parent))
     if len(n["keywords"]) > KW_SOFT_LIMIT:
         print(tr(lg,
                  "⚠ 关键词偏多(%d个 > %d): 建议用 `--set-kw` 精简为 4~8 个核心词，避免泛匹配污染检索",
@@ -1341,16 +1592,23 @@ def _cmd_update_locked(a):
 def cmd_show(a):
     data = load_tree(a.root, readonly=True)
     nodes = data["nodes"]
-    n_hint = nodes.get(a.id) or {}
-    lg = resolve_lang(getattr(a, "lang", None), text=(n_hint.get("title") or "") + " " + (n_hint.get("summary") or ""), data=data)
     if a.id not in nodes:
+        lg = resolve_lang(getattr(a, "lang", None), data=data)
         print(tr(lg, "✗ 节点不存在: %s", "✗ Node not found: %s") % a.id)
         return 1
-    n = nodes[a.id]
+    target_id, redirected = resolve_merged(nodes, a.id, data.get("root", "root"))
+    if target_id not in nodes:
+        lg = resolve_lang(getattr(a, "lang", None), data=data)
+        print(tr(lg, "✗ 节点不存在: %s", "✗ Node not found: %s") % a.id)
+        return 1
+    n = nodes[target_id]
+    lg = resolve_lang(getattr(a, "lang", None), text=(n.get("title") or "") + " " + (n.get("summary") or ""), data=data)
+    if redirected:
+        print(tr(lg, "↳ `%s` 已并入 `%s`，以下显示目标节点", "↳ `%s` was merged into `%s`; showing the target node") % (a.id, target_id))
     cmap = children_map(data)
     print(tr(lg, "ID: %s | 状态: %s | 来源: %s | 置顶: %s", "ID: %s | Status: %s | Origin: %s | Pin: %s") % (
         n["id"], n["status"], n["origin"], n.get("pin", False)))
-    print(tr(lg, "路径: %s (深度 %d)", "Path: %s (depth %d)") % (path_str(data, a.id), depth_of(data, a.id)))
+    print(tr(lg, "路径: %s (深度 %d)", "Path: %s (depth %d)") % (path_str(data, target_id), depth_of(data, target_id)))
     print(tr(lg, "标题: %s", "Title: %s") % n["title"])
     print(tr(lg, "关键词: %s", "Keywords: %s") % (", ".join(n.get("keywords") or []) or "-"))
     print(tr(lg, "摘要: %s", "Summary: %s") % (n.get("summary") or "-"))
@@ -1365,11 +1623,22 @@ def cmd_show(a):
     if n.get("merged_into"):
         dst, _ = resolve_merged(nodes, n["id"], data.get("root", "root"))
         dst_title = (nodes.get(dst) or {}).get("title", "")
-        print(tr(lg, "已合并入: %s (%s) → 请优先查看或更新 `%s`",
-                 "Merged into: %s (%s) -> prefer viewing or updating `%s`") % (dst, dst_title[:24], dst))
+        print(tr(lg, "已合并入（链未解开）: %s (%s) → 请查看 `%s`",
+                 "Merged into (unresolved chain): %s (%s) -> inspect `%s`") % (dst, dst_title[:24], dst))
     if n.get("expires_when"):
         print(tr(lg, "失效条件: %s", "Expires when: %s") % n["expires_when"])
-    kids = cmap.get(a.id, [])
+    if n.get("valid_until"):
+        print(tr(lg, "有效期至: %s%s", "Valid until: %s%s") % (
+            n["valid_until"], tr(lg, " (已过期)", " (EXPIRED)") if is_expired(n) else ""))
+    revs = read_revisions(a.root, target_id, limit=3)
+    if revs:
+        print(tr(lg, "历史(最近 %d 条):", "History (last %d):") % len(revs))
+        for r in revs:
+            snap = r.get("snapshot") or {}
+            sm = (snap.get("summary") or "").replace("\n", " ")[:70]
+            print("  - %s %s [%s] %s" % (
+                (r.get("ts") or "")[:19], r.get("reason") or "", snap.get("id") or target_id, sm))
+    kids = cmap.get(target_id, [])
     print(tr(lg, "子节点 (%d): %s", "Children (%d): %s") % (
         len(kids), ", ".join("%s(%s)" % (k, nodes[k]["title"][:18]) for k in kids) or "-"))
     return 0
@@ -1403,6 +1672,9 @@ def self_check():
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             cmd_init(argparse.Namespace(root=tmp))
+        ghost = os.path.join(tmp, "ghost_root_not_created")
+        load_tree(ghost, readonly=True)
+        chk(not os.path.exists(os.path.join(ghost, "memory")), "只读读取不创建目录")
         os.makedirs(os.path.join(tmp, "work"), exist_ok=True)
         with io.open(os.path.join(tmp, "work", "drum.md"), "w", encoding="utf-8") as f:
             f.write("# 鼓\n底鼓与军鼓之间用侧链压缩让低频让位。\n")
@@ -1427,6 +1699,15 @@ def self_check():
         # 子串误伤: 'AI味' 不应把只有关键词 AI 的节点拉进核心区
         out = q("AI味")
         chk("[1. 核心主枝 (0)]" in out, "子串误伤修复")
+        # 短英文角度按词边界匹配: AI 不命中 Email，build 不命中 Rebuild
+        d_fp = load_tree(tmp)
+        d_fp["nodes"]["n-0099"] = dict(d_fp["nodes"]["root"], id="n-0099", parent="root",
+                                       title="Email pipeline", keywords=["email", "smtp"],
+                                       summary="Rebuild email pipeline", pin=False)
+        res_fp, _ = search_compact(d_fp, tmp, ["ai"])
+        chk(all(n["id"] != "n-0099" for _, n, _ in res_fp), "短英文查询不误伤Email")
+        res_fp2, _ = search_compact(d_fp, tmp, ["build"])
+        chk(all(n["id"] != "n-0099" for _, n, _ in res_fp2), "短英文查询不误伤Rebuild")
 
         # 正文兜底: 关键词只在 refs 正文里 (含 #symbol 与 :line 锚点兼容)
         chk(strip_ref_anchor("D:/proj/a.c#my_func") == "D:/proj/a.c"
@@ -1537,6 +1818,7 @@ def main(argv=None):
     ad.add_argument("--origin", default="self", choices=VALID_ORIGIN)
     ad.add_argument("--pin", action="store_true")
     ad.add_argument("--expires", default="")
+    ad.add_argument("--valid-until", dest="valid_until", default="", help="Optional YYYY-MM-DD valid-through date")
 
     up = sub.add_parser("update", help="更新已有节点")
     up.add_argument("id")
@@ -1549,11 +1831,15 @@ def main(argv=None):
     up.add_argument("--add-ref", dest="add_ref", action="append", default=[])
     up.add_argument("--add-link", dest="add_link", action="append", default=[])
     up.add_argument("--expires", default=None)
+    up.add_argument("--valid-until", dest="valid_until", default=None, help="Optional YYYY-MM-DD valid-through date ('' clears)")
     up.add_argument("--pin", action="store_true")
     up.add_argument("--unpin", action="store_true")
 
     sh = sub.add_parser("show", help="查看单个节点详情")
     sh.add_argument("id")
+
+    ex = sub.add_parser("explain", help="解释查询打分与最终选择")
+    ex.add_argument("q")
 
     a = ap.parse_args(argv)
     table = {
@@ -1563,6 +1849,7 @@ def main(argv=None):
         "add": cmd_add,
         "update": cmd_update,
         "show": cmd_show,
+        "explain": cmd_explain,
     }
     if not a.cmd:
         print(__doc__)

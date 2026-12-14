@@ -33,7 +33,7 @@ Most AI memory tools fall into one of three traps: (1) dumping thousands of toke
 2. **Zero-Hook, Single-Call Self-Bootstrapping Stepper + Stateless Relay Baton (`baton`)**  
    No fragile `PostToolUse` / `SessionStart` hooks that differ across clients and add 150–230 ms to every tool call. One command (`step.py` or MCP `memory_step`) **saves the current takeaway, reinforces used nodes, builds co-use edges, and recalls the next topic** — ending with a context-aware `Next:` hint and a 3-segment stateless `baton` (`s<step>.<time>.<4-hex-sig>`). Normal long runs stay quiet (with a 1-line reminder every 6 steps); a dropped baton on write, corrupted batons, overnight gaps, or post-tidy changes automatically trigger a compact rule refresh — all with just **5 rules of global prompt**.
 3. **Tree Taxonomy + Anti-Echo-Chamber Recall (`3 Core + 1 Cross-Branch/Cold`)**  
-   Tree position reflects **topic only** (anti-chain auto-parenting caps depth at 3 and attaches deep leaves as siblings); heat (`score`, with 6h cooled decay) controls **ranking only**. Every query returns up to **3 core hits** (metadata + local `refs` body fallback) plus **1 cross-branch association or neglected cold node** to surface forgotten connections across projects.
+   Tree position reflects **topic only** (anti-chain auto-parenting caps depth at 3 and attaches deep leaves as siblings); heat (`score`, with time-proportional 6h decay) controls **ranking only**. Every query returns up to **3 core hits** (metadata + local `refs` body fallback) plus **1 cross-branch association or neglected cold node** to surface forgotten connections across projects.
 4. **Concurrent, Human-Readable & Self-Maintaining**  
    Reentrant cross-platform file locking (`msvcrt` on Windows / `fcntl` on POSIX + thread lock) keeps multi-session and subagent writes safe. Every commit renders a human-readable `memory/TREE.md`, and `tidy.py` detects duplicates, misplacements, wide branches, stale parent summaries, keyword bloat, and deep chains — with automatic backups and 1-command `undo`.
 5. **Fresh-Session Relay Over Marathon Chats (Prevent Attention Drift)**  
@@ -74,10 +74,10 @@ Each `step` / `memory_step` call executes in a single critical section:
    - Splits `Title: summary [kw1,kw2]` (or updates `n-xxxx` via replace / `+` append, automatically following `merged_into` if a node was merged during tidy).
    - Auto-parents with anti-chain depth cap (`≤3` levels; deep leaves attach as siblings; reparent anytime via `-p`).
    - Automatically spills summaries appended past `300` chars into `work/notes/<id>.md` and links it as a `ref`.
-   - Applies heat boost (new node `+3`, `used` nodes reinforced, direct parent `+1` only), builds co-use edges (`links`), runs `6h`-cooled decay, atomically writes `memory/tree.json`, and renders `memory/TREE.md`.
+   - Applies heat boost (new node `+3`, `used` nodes reinforced, direct parent `+1` only), builds co-use edges (`links`), accumulates time-proportional decay (one step per elapsed 6h, at least one on a calendar-day change, capped at 30 per commit), atomically writes `memory/tree.json`, and renders `memory/TREE.md`. Optional `valid_until` marks time-limited nodes; expired nodes are flagged but never auto-deleted.
 3. **3-Zone Recall & Stateless Relay Baton**:
    - When `query` is provided, tokenizes multi-angle query terms, scores node metadata + local `refs` body fallback, and returns **≤3 core hits + 1 cross-branch association or neglected cold node**.
-   - Verifies and issues a 3-segment stateless `baton` (`-b` / `baton`, zero extra local files, naturally safe for multi-window and subagent fan-out; salt includes `tidy_ver` so old-window batons auto-refresh after tidy). Normal turns stay quiet (with a 1-line `Reminder(s6):` every 6 steps); an invalid/stale baton or a missing baton on write injects a compact `Recalibrate:` or `Refresh:` (a fresh recall without a baton just issues `s1`), followed by a state-aware `Next:` line and `Tidy suggested:` only when thresholds are exceeded.
+   - Verifies and issues a 3-segment stateless `baton` (`-b` / `baton`, zero extra local files, naturally safe for multi-window and subagent fan-out; salt includes `root_uid`, `root.created`, and `tidy_ver` so old-window batons auto-refresh after tidy or tree replacement). Normal turns stay quiet (with a 1-line `Reminder(s6):` every 6 steps); an invalid/stale baton or a missing baton on write injects a compact `Recalibrate:` or `Refresh:` (a fresh recall without a baton just issues `s1`), followed by a state-aware `Next:` line and `Tidy suggested:` only when thresholds are exceeded.
 
 ### 3. Stateless Relay Baton (Zero-Hook Anti-Drift)
 
@@ -89,7 +89,7 @@ s<step>.<b36_min>.<4-hex-sig>    # e.g. s2.1k9f.a4c2 (~12 chars, 2–3 tokens)
 
 - **`s<step>`**: Consecutive relay step counter (`s1` → `s2` → ...), isolated per window/subagent because the server stores no session state.
 - **`<b36_min>`**: Base-36 minute timestamp (since `2024-01-01 UTC`) for idle/overnight detection.
-- **`<4-hex-sig>`**: 4-hex SHA-256 tag salted with `root.created` + `tidy_ver` — catches LLM hallucinations/truncation and auto-invalidates stale windows after `tidy.py` restructures or `undo`.
+- **`<4-hex-sig>`**: 4-hex SHA-256 tag salted with `root_uid` + `root.created` + `tidy_ver` — catches LLM hallucinations/truncation and auto-invalidates stale windows after `tidy.py` restructures, `undo`, or a tree/data-root swap.
 
 **Tiered Fail-Open Recalibration** (never blocks reads or writes; injects reminders right at the end of tool output where LLM attention is highest):
 
@@ -154,7 +154,10 @@ python step.py --root ~/.memory-anywhere "next topic" \
 # 4. Commit immediately on a new takeaway (omit query = commit only)
 python step.py --root ~/.memory-anywhere -b "<baton>" -n "Title: 1-2 sentence takeaway" -r "/abs/path" -u n-0001
 
-# 5. Specify or fix parent node anytime
+# 5. Time-limited fact (optional validity end date; '' clears on update)
+python step.py --root ~/.memory-anywhere -b "<baton>" -n "Title: takeaway" --valid-until 2027-01-31
+
+# 6. Specify or fix parent node anytime
 python step.py --root ~/.memory-anywhere -n "n-0012" -p n-0047
 ```
 
@@ -178,6 +181,8 @@ python step.py --root ~/.memory-anywhere --show n-0001      # Full node details,
 python step.py --root ~/.memory-anywhere --check            # Read-only integrity & broken-ref check
 python step.py --root ~/.memory-anywhere --archive n-0012   # Deprecate a wrong or obsolete node in one step
 python step.py --root ~/.memory-anywhere --print-config     # Print ready-to-paste MCP configs for this machine
+python step.py --root ~/.memory-anywhere --stats            # Event/recall/baton statistics
+python step.py --root ~/.memory-anywhere --explain-query "topic risk_term"  # Explain scoring & selection
 python step.py --root ~/.memory-anywhere --tidy             # Read-only maintenance report
 python step.py --root ~/.memory-anywhere --tidy --apply     # Backup, archive dormant leaves, prune weak edges
 python step.py --root ~/.memory-anywhere --tidy undo        # Roll back to latest backup
@@ -192,6 +197,8 @@ Choose **MCP** (best for Claude Desktop, Cursor, Antigravity, Windsurf, ZCode, C
 ### Option A: MCP Server (`mcp_server.py`)
 
 Exposes 3 focused tools with standard MCP `annotations` (`readOnlyHint` on `memory_show` / `memory_view` so supporting clients skip unnecessary permission prompts): `memory_step` (commit + recall), `memory_show` (inspect node), and `memory_view` (dashboard / health check).
+
+The stdio server supports **both** the legacy `initialize` handshake and the **MCP 2026-07-28 stateless protocol** (`server/discover`, per-request `_meta` protocol version, `resultType`/cache hints); both initialize and discover results include compact server `instructions` so clients that honor them get the memory rules without a global prompt (the prompt remains a fallback).
 
 **Generate ready-to-paste config for your machine (optional `--lang auto|en|zh`, default `auto` follows chat language):**
 
@@ -282,6 +289,8 @@ Measured on pure Python 3.12 stdlib (Windows, single JSON store, no extensions):
 
 > `tidy.py` uses an exact prefix-filtered inverted index for Jaccard duplicate detection (mathematically identical to full pairwise scan, ~14–100× faster at 500–3,000 nodes).
 
+> **Reproducibility note**: The numbers below are historical measurements from the author's real multi-project tree, not generated by the repository test suite. For a deterministic, dependency-free retrieval regression gate, run `python -B bench/run_bench.py --check` (also executed in CI).
+
 ### Real-World Recall & Association Metrics
 
 Measured on a multi-project engineering tree (**118 active nodes, 10 top branches, 325 rounds, 649 events, 115 queries**):
@@ -304,6 +313,7 @@ Measured on a multi-project engineering tree (**118 active nodes, 10 top branche
 - **What it intentionally does NOT do**: Because it has zero embedding/vector dependencies, it **does not perform pure cross-lingual or zero-overlap semantic synonym matching** (searching `"auth expired"` will not match a node containing only `"登录失效"` unless they share a term, keyword, or co-use edge). Pass 2–4 concrete angles (e.g. `"OAuth token 登录失效"`) for high recall.
 - **Experience only, no task progress or logs**: Task progress is already easy to read from the codebase and file state. Memory Anywhere intentionally **does not record task progress or raw execution logs**, keeping the tree high-signal and focused strictly on reusable experience and pointers.
 - **Long-session drift & stateless baton**: Because Memory Anywhere is zero-hook and prompt-driven, every `step` / `memory_step` call issues a 3-segment stateless `baton` and a self-contained `Next:` line. Normal long runs stay quiet (with a 1-line reminder every 6 steps) without nagging; a dropped baton on write, corrupted batons, overnight/60-min gaps, or post-tidy changes automatically trigger a compact rule refresh. If you prefer extra reminders in a hook-capable client, you can still add a lightweight client hook of your own.
+- **Time-limited facts & history**: Optional `valid_until` marks environment/config facts that expire; expired nodes are surfaced with a warning instead of being silently trusted or deleted. Replaced summaries and merged nodes keep pre-change snapshots in `memory/revisions/<id>.jsonl` (browsable via `show`).
 
 ---
 
@@ -316,6 +326,7 @@ Measured on a multi-project engineering tree (**118 active nodes, 10 top branche
 - `GLOBAL_PROMPT.md` / `RULES.md` / `skills/memory-anywhere/SKILL.md` — 5-rule global prompt, design rules, and agent skill
 - `integrations/antigravity-plugin/` — Ready-to-copy Antigravity plugin template (`plugin.json`, `mcp_config.json`, `rules/AGENTS.md`)
 - `integrations/dsh-bundle/` — Ready-to-edit DeepSeek Harness (`dsh`) config bundle (`cordis.patch.yml`, `package.json`, locale/docs)
+- `bench/run_bench.py` — Deterministic synthetic retrieval regression gate (CI)
 - `CHANGELOG.md` — Release history and changelog
 
 ## License

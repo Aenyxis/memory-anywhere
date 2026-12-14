@@ -2,6 +2,19 @@
 
 All notable changes to **Memory Anywhere** are documented in this file.
 
+## v1.2.0 (2026-12-14) — Correctness Hardening, Time Validity & Diagnostics
+
+### Correctness fixes
+- **No silent summary loss**: empty append markers (`补充`, `补充：`, `+`) are rejected as no-ops with a warning; merge rejects archived/already-merged nodes, refuses `merged_into` cycles, and migrates association weights symmetrically; post-commit derived-file failures (`TREE.md` / `events.jsonl`) are warnings instead of false failures; `tidy undo` removes the backup only after the restored tree has been saved; `show` now follows `merged_into` redirects and displays revision history.
+- **Archived-parent safety**: archiving a parent promotes active children, writing under archived parents is rejected, and `--check` flags active nodes under archived parents or cyclic `merged_into` chains.
+- **MCP robustness**: malformed params/arguments return JSON-RPC errors instead of crashing the stdio server; read-only tools no longer create `memory/` or `.lock`; short ASCII queries use word boundaries (`AI` no longer matches `Email`/`Rebuild`); baton salt includes a persisted `root_uid`.
+
+### New capabilities
+- **MCP dual-era support**: legacy `initialize` + MCP 2026-07-28 stateless `server/discover` / per-request `_meta` / cache hints, with compact server `instructions` in both initialize and discover results.
+- **Time validity & revision history**: optional `valid_until` (`YYYY-MM-DD`) via CLI/MCP; expired nodes flagged on recall/show/tidy; pre-change snapshots appended to `memory/revisions/<id>.jsonl` on replace/merge and browsable through `show`.
+- **Time-proportional decay**: -1 per elapsed 6 hours (at least one step on a calendar-day change, capped at 30 steps per commit); tidy dormancy also considers 30 days, not only rounds.
+- **Diagnostics**: `step.py --stats`, `step.py --explain-query "..."`, and `bench/run_bench.py --check` (synthetic retrieval regression gate wired into CI). Version metadata is now `1.2.0`; CI covers Python 3.9–3.13.
+
 ## v1.1.0 (2026-12-14) — Stateless Relay Baton & Drift Recalibration
 
 ### Stateless Relay Baton & Drift Control (`step.py`, `tidy.py`, `mcp_server.py`)

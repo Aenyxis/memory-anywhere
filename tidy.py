@@ -36,6 +36,7 @@ except Exception:
     pass
 
 ARCHIVE_IDLE_ROUNDS = 30     # 叶子节点连续多少轮未被用到且零使用 → 归档候选
+ARCHIVE_IDLE_DAYS = 30       # 或按日期长期未用（长期无 step 时 round 不增长）
 ASSOC_DECAY = 0.7            # 每次整理, 自动联想权重 ×0.7
 ASSOC_DROP = 0.3             # 低于此值的自动联想被修剪
 DUP_JACCARD = 0.6            # 词面重合度达到即列为重复候选
@@ -84,12 +85,20 @@ def cmd_undo(root, lang="auto"):
         except Exception:
             prev_ver = 0
     last = olds[-1]
-    shutil.copy2(last, T.paths(root)["tree"])
-    os.remove(last)
-    data = T.load_tree(root)
+    try:
+        with io.open(last, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        lg = T.resolve_lang(lang)
+        print(T.tr(lg, "✗ 备份无法读取: %s", "✗ Backup cannot be read: %s") % e)
+        return 1
     data["tidy_ver"] = max(prev_ver, int(data.get("tidy_ver", 0))) + 1
     lg = T.resolve_lang(lang, data=data)
     T.save_tree(data, root=root)
+    try:
+        os.remove(last)
+    except OSError:
+        pass
     T.log_event({"op": "tidy_undo", "from": os.path.basename(last)}, root=root)
     print(T.tr(lg, "✓ 已回滚到 %s", "✓ Restored backup %s") % os.path.basename(last))
     return 0
@@ -116,6 +125,8 @@ def move_subtree(data, nid, new_parent, lang="auto"):
         return False, T.tr(lg, "节点不存在或为根: %s", "Node not found or is root: %s") % nid
     if new_parent not in nodes:
         return False, T.tr(lg, "目标父节点不存在: %s", "Target parent not found: %s") % new_parent
+    if new_parent != data["root"] and nodes[new_parent].get("status") == "archived":
+        return False, T.tr(lg, "目标父节点已归档: %s", "Target parent is archived: %s") % new_parent
     if new_parent in set(subtree_ids(data, nid)):
         return False, T.tr(lg, "禁止成环: `%s` 不能挂到自己的子孙 `%s` 下",
                            "Cycle blocked: cannot move `%s` under its descendant `%s`") % (nid, new_parent)
@@ -139,15 +150,35 @@ def new_node(data, parent, title, kws, summary):
     return nid
 
 
-def merge_nodes(data, keep, drop, lang="auto"):
+def _idle_days(node):
+    raw = node.get("last_used") or node.get("updated") or node.get("created") or ""
+    try:
+        d = datetime.date.fromisoformat(str(raw)[:10])
+        return max(0, (datetime.date.today() - d).days)
+    except ValueError:
+        return 0
+
+
+def merge_nodes(data, keep, drop, lang="auto", root=None):
     lg = T.resolve_lang(lang, data=data)
     nodes = data["nodes"]
     if keep == drop or keep not in nodes or drop not in nodes or data["root"] in (keep, drop):
         return False, T.tr(lg, "合并参数无效", "Invalid merge arguments")
+    k, d = nodes[keep], nodes[drop]
+    if k.get("status") == "archived" or d.get("status") == "archived":
+        return False, T.tr(lg, "不能合并已归档节点: keep=%s drop=%s",
+                           "Cannot merge archived node(s): keep=%s drop=%s") % (keep, drop)
+    if k.get("merged_into") or d.get("merged_into"):
+        return False, T.tr(lg, "节点已带 merged_into，请先解析最终目标: keep=%s drop=%s",
+                           "Node already has merged_into; resolve the final target first: keep=%s drop=%s") % (keep, drop)
+    if T.merged_into_cycle(nodes, keep) or T.merged_into_cycle(nodes, drop):
+        return False, T.tr(lg, "merged_into 链存在环，拒绝合并", "merged_into chain has a cycle; merge refused")
     if keep in set(subtree_ids(data, drop)):
         return False, T.tr(lg, "`%s` 是 `%s` 的子孙, 请反过来合并",
                            "`%s` is a descendant of `%s`; reverse merge order") % (keep, drop)
-    k, d = nodes[keep], nodes[drop]
+    if root:
+        T.record_revision(root, keep, T.node_snapshot(k), "merge_keep", extra={"merged": drop})
+        T.record_revision(root, keep, T.node_snapshot(d), "merge_drop:%s" % drop)
     for field in ("keywords", "refs"):
         for x in d.get(field) or []:
             if x not in k[field]:
@@ -155,9 +186,32 @@ def merge_nodes(data, keep, drop, lang="auto"):
     for x in d.get("links") or []:
         if x not in (keep, drop) and x not in k["links"]:
             k["links"].append(x)
+    # 迁移联想边：按「双向同一权重」合并 drop 的邻居，避免重复累加导致不对称。
+    keep_assoc = k.setdefault("assoc", {})
+    weights = {}
     for other, w in (d.get("assoc") or {}).items():
-        if other not in (keep, drop):
-            T.add_assoc(nodes, keep, other, float(w))
+        if other in (keep, drop) or other not in nodes:
+            continue
+        weights[other] = max(weights.get(other, 0.0), float(w))
+    for cid, c in nodes.items():
+        if cid in (keep, drop):
+            continue
+        w = (c.get("assoc") or {}).get(drop)
+        if w is not None:
+            weights[cid] = max(weights.get(cid, 0.0), float(w))
+    for cid, c in nodes.items():
+        asc = c.get("assoc")
+        if isinstance(asc, dict) and drop in asc:
+            asc.pop(drop, None)
+    keep_assoc.pop(drop, None)
+    for other, w in weights.items():
+        if other not in nodes:
+            continue
+        other_assoc = nodes[other].setdefault("assoc", {})
+        base = max(float(keep_assoc.get(other, 0.0)), float(other_assoc.get(keep, 0.0)))
+        val = round(min(T.ASSOC_CAP, base + float(w)), 3)
+        keep_assoc[other] = val
+        other_assoc[keep] = val
     k["score"] = max(int(k.get("score", 0)), int(d.get("score", 0))) + min(int(k.get("score", 0)), int(d.get("score", 0))) // 2
     k["used"] = int(k.get("used", 0)) + int(d.get("used", 0))
     k["seen"] = int(k.get("seen", 0)) + int(d.get("seen", 0))
@@ -169,11 +223,6 @@ def merge_nodes(data, keep, drop, lang="auto"):
         if drop in (c.get("links") or []):
             c["links"] = [keep if x == drop else x for x in c["links"] if x != cid]
             c["links"] = list(dict.fromkeys(x for x in c["links"] if x != cid))
-        asc = c.get("assoc") or {}
-        if drop in asc:
-            w = asc.pop(drop)
-            if cid != keep:
-                asc[keep] = round(min(T.ASSOC_CAP, float(asc.get(keep, 0.0)) + float(w)), 3)
     d["status"] = "archived"
     d["merged_into"] = keep
     d["assoc"] = {}
@@ -195,9 +244,11 @@ def analyze(data):
     for nid, n in live.items():
         kids = [c for c in cmap.get(nid, []) if nodes[c].get("status") != "archived"]
         idle = cur_round - int(n.get("last_round", 0))
+        idle_days = _idle_days(n)
         if (not kids and not n.get("pin") and n.get("status") in ("done", "note")
-                and int(n.get("score", 0)) == 0 and int(n.get("used", 0)) == 0 and idle >= ARCHIVE_IDLE_ROUNDS):
-            rep["archive"].append((nid, idle))
+                and int(n.get("score", 0)) == 0 and int(n.get("used", 0)) == 0
+                and (idle >= ARCHIVE_IDLE_ROUNDS or idle_days >= ARCHIVE_IDLE_DAYS)):
+            rep["archive"].append((nid, idle, idle_days))
 
     # 2. 弱联想修剪预估
     weak = 0
@@ -315,6 +366,10 @@ def analyze(data):
 
     # 8. 带失效条件的节点(需 AI 判断是否已失效)
     rep["expires"] = [(nid, n["expires_when"]) for nid, n in live.items() if n.get("expires_when")]
+    rep["expired"] = sorted(
+        [(nid, n.get("valid_until") or "") for nid, n in live.items() if T.is_expired(n)],
+        key=lambda x: (x[1], x[0]),
+    )
 
     # 9. 过深链(v6 自动挂载会把同会话节点串成链表): 第一个超深层级的节点建议上挪到所属一级主干
     lim = T.MAX_PARENT_DEPTH + 1
@@ -340,10 +395,12 @@ def print_report(data, rep, lang="auto"):
         int(data.get("round", 0)), len(nodes) - 1, int(data.get("next_id", 1)) - int(data.get("tidy_next_id", 1))))
     print(T.tr(lg, "\n## A. 脚本可自动执行（`--apply`）", "\n## A. Safe Automatic Actions (`--apply`)"))
     print(T.tr(lg,
-               "- 归档沉寂叶子: %d 个（≥%d 轮未用且零使用；归档后仍可被冷枝打捞）",
-               "- Archive dormant leaves: %d (>=%d idle rounds, 0 uses; still reachable via cold salvage)") % (len(rep["archive"]), ARCHIVE_IDLE_ROUNDS))
-    for nid, idle in rep["archive"][:8]:
-        print(T.tr(lg, "  - `%s` %s (闲置 %d 轮)", "  - `%s` %s (idle %d rounds)") % (nid, t(nid), idle))
+               "- 归档沉寂叶子: %d 个（≥%d 轮或 ≥%d 天未用且零使用；归档后仍可被冷枝打捞）",
+               "- Archive dormant leaves: %d (>=%d idle rounds or >=%d days, 0 uses; still reachable via cold salvage)") % (
+        len(rep["archive"]), ARCHIVE_IDLE_ROUNDS, ARCHIVE_IDLE_DAYS))
+    for nid, idle, idle_days in rep["archive"][:8]:
+        print(T.tr(lg, "  - `%s` %s (闲置 %d 轮 / %d 天)", "  - `%s` %s (idle %d rounds / %d days)") % (
+            nid, t(nid), idle, idle_days))
     print(T.tr(lg,
                "- 自动联想衰减 ×%.1f，修剪约 %d 条弱联想（手工虫洞不受影响）",
                "- Decay auto-associations x%.1f and prune ~%d weak edge(s) (manual links preserved)") % (ASSOC_DECAY, rep["weak_assoc"]))
@@ -385,6 +442,10 @@ def print_report(data, rep, lang="auto"):
         print(T.tr(lg,
                    "- `%s` %s: 「%s」→ 已失效则 `python tree.py update %s --status archived`",
                    "- `%s` %s: \"%s\" -> if expired, `python tree.py update %s --status archived`") % (nid, t(nid), cond[:40], nid))
+    print(T.tr(lg, "### 已过期节点 (%d)", "### Expired Nodes (%d)") % len(rep.get("expired") or []))
+    for nid, vu in (rep.get("expired") or [])[:8]:
+        print(T.tr(lg, "- `%s` %s: valid_until=%s（已过期，建议复核或归档）",
+                   "- `%s` %s: valid_until=%s (expired; review or archive)") % (nid, t(nid), vu))
     print(T.tr(lg, "### 过深链 (%d 个节点超过 %d 层)", "### Deep Chains (%d nodes deeper than %d)") % (len(rep.get("deep") or []), T.MAX_PARENT_DEPTH + 1))
     for nid, size, to in (rep.get("deep") or [])[:8]:
         print(T.tr(lg,
@@ -398,7 +459,7 @@ def print_report(data, rep, lang="auto"):
 
 def apply_safe(data, rep):
     nodes = data["nodes"]
-    for nid, _ in rep["archive"]:
+    for nid, *_ in rep["archive"]:
         nodes[nid]["status"] = "archived"
         nodes[nid]["updated"] = T.today_str()
     pruned = 0
@@ -467,7 +528,7 @@ def self_check():
         chk([d[0] for d in rep["deep"]] == [chain[-2]] and rep["deep"][0][2] == br_b, "过深链识别")
         chk(rep["wide"] and len(rep["wide"][0][2]) >= 2, "宽枝聚类")
         chk(any(nid == bloat for nid, _ in rep.get("kw_bloat") or []), "关键词膨胀识别")
-        chk(all(nid not in (br_a, br_b) for nid, _ in rep["archive"]), "不归档父节点")
+        chk(all(nid not in (br_a, br_b) for nid, *_ in rep["archive"]), "不归档父节点")
         with contextlib.redirect_stdout(io.StringIO()):
             print_report(data, rep)
 
@@ -483,6 +544,8 @@ def self_check():
         # merge
         okm, _ = merge_nodes(data, dup1, dup2)
         chk(okm and data["nodes"][dup2].get("merged_into") == dup1, "merge")
+        okr, _ = merge_nodes(data, dup2, dup1)
+        chk(not okr and data["nodes"][dup2].get("merged_into") == dup1, "反向merge拒绝已归档节点")
         # apply: 弱联想被剪, 提示清零(新增数)
         n_arch, pruned = apply_safe(data, analyze(data))
         chk(kids[6] not in (data["nodes"][kids[5]].get("assoc") or {}), "弱联想修剪")
@@ -491,12 +554,46 @@ def self_check():
         ver_before_undo = int(data.get("tidy_ver", 0))
         chk(ver_before_undo >= 1, "apply_safe 递增 tidy_ver")
         T.save_tree(data, root=tmp)
+        # undo 只有在保存成功后才删除备份
+        bdir = backup_dir(tmp)
+        backups_before = sorted(glob.glob(os.path.join(bdir, "tree-*.json")))
+        orig_save = T.save_tree
+        def _fail_save(*_a, **_kw):
+            raise OSError("simulated undo save failure")
+        T.save_tree = _fail_save
+        try:
+            failed_undo = False
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cmd_undo(tmp)
+            except OSError:
+                failed_undo = True
+            chk(failed_undo and sorted(glob.glob(os.path.join(bdir, "tree-*.json"))) == backups_before,
+                "undo保存失败保留备份")
+        finally:
+            T.save_tree = orig_save
         # undo 回到 group 之前
         with contextlib.redirect_stdout(io.StringIO()):
             cmd_undo(tmp)
         d2 = T.load_tree(tmp)
         chk(mid not in d2["nodes"] and d2["nodes"][kids[0]]["parent"] == br_a, "undo 回滚")
         chk(int(d2.get("tidy_ver", 0)) == ver_before_undo + 1, "undo 递增 tidy_ver")
+
+        # merge 联想权重双向对称 + show 跟随 merged_into
+        wa = new_node(d2, br_a, "权重A", ["权重"], "A")
+        wb = new_node(d2, br_a, "权重B", ["权重"], "B")
+        wc = new_node(d2, br_b, "权重C", ["权重"], "C")
+        T.add_assoc(d2["nodes"], wb, wc, 2.0)
+        ok_w, _ = merge_nodes(d2, wa, wb, root=tmp)
+        chk(ok_w and abs(d2["nodes"][wa].get("assoc", {}).get(wc, 0) - 2.0) < 1e-6
+            and abs(d2["nodes"][wc].get("assoc", {}).get(wa, 0) - 2.0) < 1e-6, "merge联想权重对称")
+        chk(len(T.read_revisions(tmp, wa)) >= 2, "merge保留修订历史")
+        T.save_tree(d2, root=tmp)
+        buf_show = io.StringIO()
+        with contextlib.redirect_stdout(buf_show):
+            T.cmd_show(argparse.Namespace(root=tmp, id=wb, lang="en"))
+        chk("showing the target node" in buf_show.getvalue()
+            and ("ID: %s" % wa) in buf_show.getvalue(), "show跟随merged_into")
 
         print("[tidy.py self-check]", "OK" if ok else "FAIL: " + ", ".join(fails))
         return 0 if ok else 1
@@ -553,6 +650,9 @@ def main(argv=None):
                     if a.parent not in data["nodes"]:
                         print(T.tr(lg, "✗ 父节点不存在: %s", "✗ Parent node not found: %s") % a.parent)
                         return 1
+                    if a.parent != data["root"] and data["nodes"][a.parent].get("status") == "archived":
+                        print(T.tr(lg, "✗ 父节点已归档: %s", "✗ Parent node is archived: %s") % a.parent)
+                        return 1
                     ids = T.parse_list(a.ids)
                     bad = [x for x in ids if x not in data["nodes"]]
                     if bad:
@@ -572,7 +672,7 @@ def main(argv=None):
                     return 0
                 if a.cmd == "merge":
                     backup(root)
-                    ok, msg = merge_nodes(data, a.keep, a.drop, lang=lg)
+                    ok, msg = merge_nodes(data, a.keep, a.drop, lang=lg, root=root)
                     if ok:
                         bump_tidy_ver(data)
                         T.save_tree(data, root=root)

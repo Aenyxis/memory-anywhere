@@ -11,8 +11,8 @@
 ## 用法
 
 - 开场/切题：`memory_step(query="主题词 风险词")`（≤3 核心 + 1 跨枝/冷枝；新窗口首次调用不带 `baton`）。
-- 里程碑存档：`memory_step(note="标题：结论", refs=["路径"], used="旧id", baton="<上次返回>")`；切题加 `query`，省略 `query` 仅写入；`n-xxxx +补充` 追加、`n-xxxx 新结论` 替换。
-- 维护：`memory_view(mode="view"|"check")`；仅出现 `建议整理:` 时另开会话跑 `step.py --tidy`。
+- 里程碑存档：`memory_step(note="标题：结论", refs=["路径"], used="旧id", baton="<上次返回>")`；切题加 `query`，省略 `query` 仅写入；`n-xxxx +补充` 追加、`n-xxxx 新结论` 替换；可用 `valid_until="YYYY-MM-DD"` 标注时效性结论。
+- 维护：`memory_view(mode="view"|"check")`；仅出现 `建议整理:` 时另开会话跑 `step.py --tidy`；`step.py --stats` / `--explain-query` 可用于诊断。
 
 ## 已知边界
 

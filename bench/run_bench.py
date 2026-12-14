@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Small deterministic retrieval regression benchmark for Memory Anywhere.
+
+This is a synthetic smoke/regression check (no LLM, no network, no external
+dependencies).  It is NOT a reproduction of the historical real-world numbers
+in README.md; it protects the 3-core + 1-extra recall path from obvious
+ranking regressions.
+"""
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import tree as T  # noqa: E402
+
+
+def _node(data, nid, title, kws, summary, parent="root", assoc=None):
+    data["nodes"][nid] = {
+        "id": nid,
+        "parent": parent,
+        "title": title,
+        "keywords": list(kws),
+        "summary": summary,
+        "refs": [],
+        "links": [],
+        "assoc": dict(assoc or {}),
+        "status": "note",
+        "origin": "self",
+        "pin": False,
+        "score": 0,
+        "seen": 0,
+        "used": 0,
+        "expires_when": "",
+        "valid_until": "",
+        "created": T.today_str(),
+        "updated": T.today_str(),
+        "last_used": "",
+        "last_round": 0,
+    }
+
+
+def make_fixture():
+    data = T.make_empty_tree()
+    data["round"] = 10
+    data["next_id"] = 9
+    _node(data, "n-0001", "Docker build cache", ["docker", "build", "cache"],
+          "Prune stale layers before rebuilding images")
+    _node(data, "n-0002", "Godot headless import", ["godot", "headless", "import"],
+          "Run --import once before --check-only")
+    _node(data, "n-0003", "Windows sandbox ACL", ["windows", "sandbox", "acl"],
+          "Restricted token cannot create 0700 temp dirs")
+    _node(data, "n-0004", "OAuth token expiry", ["oauth", "token", "expiry"],
+          "Refresh tokens before API calls")
+    _node(data, "n-0005", "MCP 2026-07-28 protocol", ["mcp", "protocol", "discover"],
+          "Stateless requests use server/discover and _meta")
+    _node(data, "n-0006", "Docker layer prune", ["docker", "layer", "prune"],
+          "Clean build dir before codegen", parent="n-0001")
+    _node(data, "n-0007", "Godot autoload import", ["godot", "autoload", "import"],
+          "Autoloads are built before scenes", parent="n-0002")
+    _node(data, "n-0008", "MCP instructions", ["mcp", "instructions", "protocol"],
+          "Server instructions carry the compact memory policy", parent="n-0005")
+    T.add_assoc(data["nodes"], "n-0001", "n-0006", 1.0)
+    T.add_assoc(data["nodes"], "n-0002", "n-0007", 1.0)
+    T.add_assoc(data["nodes"], "n-0005", "n-0008", 1.0)
+    return data
+
+
+CASES = [
+    ("docker cache", "n-0001"),
+    ("godot headless", "n-0002"),
+    ("windows acl", "n-0003"),
+    ("oauth expiry", "n-0004"),
+    ("mcp discover", "n-0005"),
+    ("docker layer prune", "n-0006"),
+]
+
+
+def main(argv=None):
+    import argparse
+    p = argparse.ArgumentParser(description="Memory Anywhere retrieval regression benchmark")
+    p.add_argument("--check", action="store_true", help="Exit non-zero if regression thresholds fail")
+    p.add_argument("--loops", type=int, default=20)
+    a = p.parse_args(argv)
+    data = make_fixture()
+    root = os.path.join(HERE, "_unused_root")
+    core_hits = recall_hits = 0
+    mrr = chars = 0.0
+    t0 = time.perf_counter()
+    for _ in range(max(1, a.loops)):
+        for q, expected in CASES:
+            results, _weak = T.search_compact(data, root, T.parse_query(q), n_core=3, n_extra=1)
+            ids = [n["id"] for _, n, _ in results]
+            core_ids = [n["id"] for kind, n, _ in results if kind == "核心"]
+            if expected in core_ids:
+                core_hits += 1
+            if expected in ids:
+                recall_hits += 1
+                mrr += 1.0 / (ids.index(expected) + 1)
+            else:
+                mrr += 0.0
+            chars += sum(len(n.get("title") or "") + len(n.get("summary") or "")
+                         + len(",".join(n.get("refs") or [])) for _, n, _ in results)
+    elapsed = time.perf_counter() - t0
+    n = len(CASES) * max(1, a.loops)
+    core_rate = core_hits / float(n)
+    recall_rate = recall_hits / float(n)
+    avg_chars = chars / float(n)
+    avg_mrr = mrr / float(n)
+    print("[bench] cases=%d loops=%d core_hit=%.1f%% recall=%.1f%% mrr=%.3f avg_chars=%.1f avg_ms=%.2f" % (
+        len(CASES), a.loops, core_rate * 100, recall_rate * 100, avg_mrr, avg_chars,
+        elapsed * 1000.0 / float(n)))
+    if a.check:
+        bad = []
+        if core_rate < 1.0:
+            bad.append("core_hit<100%")
+        if recall_rate < 1.0:
+            bad.append("recall<100%")
+        if avg_chars > 1500:
+            bad.append("avg_chars>1500")
+        if bad:
+            print("[bench] FAIL: " + ", ".join(bad))
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

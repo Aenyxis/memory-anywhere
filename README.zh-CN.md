@@ -33,7 +33,7 @@
 2. **零 Hook、单命令自举步进 + 无状态接力棒（`baton`）**  
    彻底告别各客户端五花八门且拖慢工具调用的 Hook。用一次调用（`step.py` 或 MCP `memory_step`）原子完成 **存档本轮结论 → 链路加分 → 共现连边 → 检索下一步**，返回值末尾自带状态感知的 1 行 `下一步:` 提示与 3 段无状态接力棒（`s<步数>.<时间>.<4位校验码>`）——正常连续推进静默不打扰（每 6 步附 1 行周期提醒），写入时掉棒、篡改、隔夜超时或树刚整理过会自动注入精简规则校准（新窗口首次纯检索不带棒时静默签发 `s1`），全局提示词只需 **5 条规则**。
 3. **树形归类 + 跨枝联想反回音室（3 核心 + 1 跨枝/冷枝）**  
-   树位置只表达**主题归属**（自动挂载防链表化：深层叶子改挂兄弟、最深 3 层，支持 `-p` 随时改挂）；热分只负责**排序**（仅回传直接父节点 `+1` + 6h 冷却衰减）。每次检索返回 **≤3 核心**（元数据 + 本地 `refs` 正文兜底）+ **1 跨枝联想或冷枝打捞**，主动唤醒跨项目的隐性关联。
+   树位置只表达**主题归属**（自动挂载防链表化：深层叶子改挂兄弟、最深 3 层，支持 `-p` 随时改挂）；热分只负责**排序**（仅回传直接父节点 `+1` + 按真实经过时间累积的 6h 衰减）。每次检索返回 **≤3 核心**（元数据 + 本地 `refs` 正文兜底）+ **1 跨枝联想或冷枝打捞**，主动唤醒跨项目的隐性关联。
 4. **多会话并发安全、人类可读、自维护**  
    跨平台可重入文件锁（Windows `msvcrt` / POSIX `fcntl` + 线程锁）保护读写；每次落盘同步生成可读大纲 `memory/TREE.md`；内置 `tidy.py` 巡检重复、挂错、宽枝、过深链、摘要过时与关键词膨胀，支持自动备份和一键 `undo`。
 5. **推荐按阶段多开新窗口接力（防止长会话注意力丢失）**  
@@ -74,10 +74,10 @@ flowchart TD
    - 解析 `标题：摘要 [词1,词2]`（或按 `n-xxxx` 替换 / `补充：` 追加更新旧节点；若旧节点已在整理中并入新节点，自动沿 `merged_into` 跟随）。
    - 防链表化自动挂父（树深上限 3 层，深层叶子改挂兄弟；挂错可随时用 `-p` 改挂）。
    - 摘要追加超过 `300` 字时，自动把旧摘要溢出到 `work/notes/<id>.md` 并挂为 `ref`，保持主树轻量。
-   - 执行热分更新（新节点 `+3`、用到的旧节点加分、仅直接父节点 `+1`）、建立共现连边（`links`）、执行 `6h` 冷却衰减，最后原子写盘 `memory/tree.json` 并渲染可读大纲 `memory/TREE.md`。
+   - 执行热分更新（新节点 `+3`、用到的旧节点加分、仅直接父节点 `+1`）、建立共现连边（`links`）、按真实时间累积衰减（每满 6h 一步，跨自然日至少一步，单次提交最多 30 步），最后原子写盘 `memory/tree.json` 并渲染可读大纲 `memory/TREE.md`。可用可选 `valid_until` 标记有时效的节点；过期只在召回中标注，从不自动删除。
 3. **三区检索与无状态接力棒签发**：
    - 传入 `query` 时切分多角度关键词，融合元数据与 `refs` 本地正文兜底打分，返回 **≤3 核心 + 1 跨枝联想或冷枝打捞**。
-   - 校验并签发 3 段无状态接力棒（`-b` / `baton`，零额外本地文件，天然支持多窗口与子代理并发；盐值混入 `tidy_ver`，整理后旧窗口老棒自动失效刷新）：正常接力静默递增（每 6 步附 1 行 `周期提醒(s6):`）；写入掉棒、无效或跨日超时按需注入 `校准:` 或 `刷新:`（纯查询首次不带棒时静默签发 `s1`），末尾附状态感知的 `下一步:` 提示与按需 `建议整理:`。
+   - 校验并签发 3 段无状态接力棒（`-b` / `baton`，零额外本地文件，天然支持多窗口与子代理并发；盐值混入 `root_uid`、`root.created` 与 `tidy_ver`，整理或换树后旧窗口老棒自动失效刷新）：正常接力静默递增（每 6 步附 1 行 `周期提醒(s6):`）；写入掉棒、无效或跨日超时按需注入 `校准:` 或 `刷新:`（纯查询首次不带棒时静默签发 `s1`），末尾附状态感知的 `下一步:` 提示与按需 `建议整理:`。
 
 ### 3. 无状态接力令牌（零 Hook 防漂移机制）
 
@@ -89,7 +89,7 @@ s<步数>.<36进制分钟>.<4位校验码>    # 例：s2.1k9f.a4c2（仅 ~12 字
 
 - **`s<步数>`**：连续接力计数（`s1` → `s2` → …）。服务端完全无状态，多窗口与子代理各自携带自己的令牌，天然隔离、互不覆盖。
 - **`<36进制分钟>`**：以 `2024-01-01 UTC` 为起点的分钟级时间戳，用于检测长时间静默或跨自然日。
-- **`<4位校验码>`**：混入 `root.created` 与 `tidy_ver` 盐值的 SHA-256 截断签名——既防模型抄错/胡编，也能在 `tidy.py` 整理或 `undo` 回滚后自动让旧窗口的老令牌失效。
+- **`<4位校验码>`**：混入 `root_uid`、`root.created` 与 `tidy_ver` 盐值的 SHA-256 截断签名——既防模型抄错/胡编，也能在 `tidy.py` 整理、`undo` 回滚或换树/换数据根后自动让旧窗口的老令牌失效。
 
 **分级 Fail-Open 纠偏策略**（永不阻断正常读写，仅在工具返回值末尾——即大模型注意力最强的位置——按需注入不同强度的提醒）：
 
@@ -155,7 +155,10 @@ python step.py --root ~/.memory-anywhere "下个话题" \
 python step.py --root ~/.memory-anywhere -b "<接力棒>" -n "标题：1-2句结论" -r "/abs/path" -u n-0001
 python step.py --root ~/.memory-anywhere -b "<接力棒>" -u n-0001
 
-# ⑤ 指定或随手修正挂载父节点（新增指定 / 配合 n-xxxx 挪位）
+# ⑤ 时效性结论（可选有效期止；更新时传空串可清除）
+python step.py --root ~/.memory-anywhere -b "<接力棒>" -n "标题：结论" --valid-until 2027-01-31
+
+# ⑥ 指定或随手修正挂载父节点（新增指定 / 配合 n-xxxx 挪位）
 python step.py --root ~/.memory-anywhere -n "n-0012" -p n-0047
 ```
 
@@ -169,6 +172,8 @@ python step.py --root ~/.memory-anywhere --show n-0001    # 查看单节点详�
 python step.py --root ~/.memory-anywhere --check          # 只读完整性与断链体检
 python step.py --root ~/.memory-anywhere --archive n-0012 # 一步作废/归档误记或过期节点
 python step.py --root ~/.memory-anywhere --print-config   # 按当前机器绝对路径打印可复制的 MCP 配置
+python step.py --root ~/.memory-anywhere --stats          # 事件/召回/接力棒统计
+python step.py --root ~/.memory-anywhere --explain-query "主题词 风险词"  # 解释查询打分与最终选择
 python step.py --root ~/.memory-anywhere --tidy           # 只读整理报告（出现 建议整理 时再跑）
 python step.py --root ~/.memory-anywhere --tidy --apply   # 备份后归档沉寂叶子与修剪弱联想
 python step.py --root ~/.memory-anywhere --tidy undo      # 一键回滚到最近备份
@@ -183,6 +188,8 @@ CLI 与 MCP 共用同一把跨平台文件锁，可在多个客户端和子代�
 ### 方式 A：MCP 接入（推荐 Claude Desktop / Cursor / Antigravity / Windsurf / ZCode / Cline）
 
 提供 3 个工具，并内置标准 MCP `annotations`（`memory_show` / `memory_view` 标为 `readOnlyHint: true`，支持该规范的客户端可免弹权限确认）：`memory_step`（结算+检索）、`memory_show`（单节点详情）、`memory_view`（树冠工作台/体检）。
+
+stdio 服务同时兼容 **legacy `initialize` 握手** 与 **MCP 2026-07-28 无会话协议**（`server/discover`、每请求 `_meta` 协议版本、`resultType`/缓存提示）；initialize 与 discover 结果都会带上精简 server `instructions`，支持该机制的客户端无需手工安装全局提示词（全局提示词仍作为后备）。
 
 **一行生成当前机器可复制配置（不改任何本机文件；可选 `--lang auto|zh|en`，默认 `auto` 跟随对话语言）：**
 
@@ -271,6 +278,8 @@ claude mcp add --scope user memory-anywhere -- python -B "/abs/path/to/memory-an
 
 > `tidy.py` 采用精确前缀过滤倒排索引做 Jaccard 查重（结果与全对扫描数学等价，500–3,000 节点提速 14–100 倍）。
 
+> **可复现性说明**：以下数字是作者真实多项目记忆树的历史实测，并非由仓库测试自动生成。仓库提供确定性、零依赖的检索回归门禁 `python -B bench/run_bench.py --check`（CI 也会运行）。
+
 ### 真实多项目检索与联想实测
 
 基于多项目工程记忆树离线回放（**118 活跃节点、10 个主干、325 轮、649 条事件、115 次查询**）：
@@ -293,6 +302,7 @@ claude mcp add --scope user memory-anywhere -- python -B "/abs/path/to/memory-an
 - **刻意不做**：零依赖不引入向量模型，因此**不做零字面重合的跨语种纯语义召回**（如仅搜「登录失效」召不回只写 `OAuth token expired` 的节点），建议查询时给 2–4 个具体角度词（如 `"OAuth token 登录失效"`）。
 - **只存经验，不记任务进度与流水账**：任务进度本身容易从代码仓库与文件状态识别，记忆树刻意**不记录任务进度和过程流水账**，只沉淀能跨会话/跨项目复用的硬经验与指针，长期保持高信噪比。
 - **长会话防漂移（无状态接力棒）**：采用零 Hook 设计，每次调用 `step` / `memory_step` 都会签发 3 段无状态接力棒（`-b` / `baton`）并在末尾附带自包含的 `下一步:` 引导；正常长对话静默递增不打扰（每 6 步附 1 行周期提醒），写入掉棒、令牌失效、隔夜超时或树刚整理过会自动注入精简规则校准（纯查询首次不带棒时静默签发 `s1`）。如习惯超长会话且所用客户端支持 Hook，也可按需自配轻量提醒 Hook。
+- **时效结论与历史**：可选 `valid_until` 标记会过期的环境/配置事实；过期节点会在召回时被标注警示，而不是被静默信任或删除。替换摘要或合并节点时，改动前快照会追加到 `memory/revisions/<id>.jsonl`（可通过 `show` 查看历史）。
 
 ---
 
@@ -305,6 +315,7 @@ claude mcp add --scope user memory-anywhere -- python -B "/abs/path/to/memory-an
 - `GLOBAL_PROMPT.md` / `RULES.md` / `skills/memory-anywhere/SKILL.md` — 5 条规则全局提示词、核心规则与技能文件
 - `integrations/antigravity-plugin/` — 开箱即用的 Antigravity 插件模板（`plugin.json`、`mcp_config.json`、`rules/AGENTS.md`）
 - `integrations/dsh-bundle/` — 待填路径的 DeepSeek Harness（`dsh`）配置 bundle 模板（`cordis.patch.yml`、`package.json`、文案/说明）
+- `bench/run_bench.py` — 确定性合成检索回归门禁（CI）
 - `CHANGELOG.md` — 版本更新日志
 
 ## License

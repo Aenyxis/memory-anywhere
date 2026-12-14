@@ -27,16 +27,20 @@ python "<MEMORY_ANYWHERE_DIR>/step.py" "next topic" -b "<baton>" -n "n-0004 +als
 # 4. Milestone checkpoint only (omit query = checkpoint only; optional [kw1,kw2] at end of -n)
 python "<MEMORY_ANYWHERE_DIR>/step.py" -b "<baton>" -n "Title: takeaway [kw1,kw2]" -r "/path/to/file" -u "old_id"
 python "<MEMORY_ANYWHERE_DIR>/step.py" -b "<baton>" -u "old_id"
+# Optional validity end date for time-limited environment/config facts ('' clears on update):
+python "<MEMORY_ANYWHERE_DIR>/step.py" -b "<baton>" -n "Title: takeaway" --valid-until 2027-01-31
 
 # 5. Specify or fix parent node anytime
 python "<MEMORY_ANYWHERE_DIR>/step.py" -n "n-0012" -p n-0047
 
-# 6. Maintenance (dashboard / inspect node / health check / tidy)
+# 6. Maintenance (dashboard / inspect node / health check / tidy / diagnostics)
 python "<MEMORY_ANYWHERE_DIR>/step.py" --view
 python "<MEMORY_ANYWHERE_DIR>/step.py" --show n-0001
 python "<MEMORY_ANYWHERE_DIR>/step.py" --check
 python "<MEMORY_ANYWHERE_DIR>/step.py" --archive n-0012
 python "<MEMORY_ANYWHERE_DIR>/step.py" --print-config
+python "<MEMORY_ANYWHERE_DIR>/step.py" --stats
+python "<MEMORY_ANYWHERE_DIR>/step.py" --explain-query "topic risk_term"
 python "<MEMORY_ANYWHERE_DIR>/step.py" --tidy [--apply | undo]
 ```
 
@@ -44,6 +48,7 @@ python "<MEMORY_ANYWHERE_DIR>/step.py" --tidy [--apply | undo]
 
 - Store **cross-client / cross-project reusable** takeaways **immediately in the turn they emerge**: (1) root causes & pitfalls, (2) user preferences/habits & hard constraints, (3) recurring patterns, design trade-offs & decisions, (4) environment/config changes, and (5) reusable paths, commands & interface contracts. Never record task progress, raw logs, or chitchat.
 - Pass back the stateless `baton` (`-b` / `baton`) verbatim on subsequent calls; omit on a fresh window's first recall.
-- Keep summaries concise (1–2 sentences). Appending past 300 chars automatically moves the old summary to `work/notes/<id>.md` and links it as a `ref`.
+- Keep summaries concise (1–2 sentences). Appending past 300 chars automatically moves the old summary to `work/notes/<id>.md` and links it as a `ref`; replaced summaries and merged nodes are snapshotted in `memory/revisions/<id>.jsonl` (visible in `show`).
 - Skip on follow-ups in the same topic and casual chat; do not append memory banners to user replies.
+- Mark time-limited facts with `valid_until="YYYY-MM-DD"` (CLI `--valid-until`); expired nodes are flagged on recall and in `tidy`/`show`, not auto-deleted.
 - Run `step.py --tidy` in a separate session only when `Tidy suggested` / `建议整理` appears.

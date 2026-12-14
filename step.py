@@ -41,13 +41,14 @@ SCORE_CAP = 30            # 单节点热分软上限, 防高频父节点滚雪�
 DECAY_STEP = 1
 PIN_FLOOR = 3
 CO_USE_MAX = 10
-DECAY_COOLDOWN_HOURS = 6  # 全树 -1 衰减每 6h 或跨自然日最多执行一次
+DECAY_COOLDOWN_HOURS = 6  # 每满 6h 记一次全局 -1 衰减；跨自然日至少记一次
+MAX_DECAY_STEPS = 30      # 单次提交最多补跑的衰减步数，防止长期闲置后一次性清零
 BATON_EPOCH = 1704067200  # 2024-01-01T00:00:00Z, 用于压缩分钟级 36 进制时间戳
 BATON_IDLE_MINS = 60      # 静默超时阈值（分钟）: 超时或跨自然日触发轻量刷新并重置 s1
 BATON_REMIND_EVERY = 6    # 长对话周期性轻量校准间隔（每 6 步提醒一次边界，不催换窗）
 
 _NODE_ID_RE = re.compile(r"^(n-\d{3,})(?:$|(?:\s+|[:：\-]\s*)(.*))$", re.I | re.S)
-_APPEND_RE = re.compile(r"^(?:补充\s*[:：]?\s*|\+\s*)(.+)$", re.S)
+_APPEND_RE = re.compile(r"^(?:补充\s*[:：]?\s*|\+\s*)(.*)$", re.S)
 _EXPLICIT_KW_RE = re.compile(r"\s*[\[【]([^\]】]{1,80})[\]】]\s*$")
 _BATON_RE = re.compile(r"^s(\d+)\.([0-9a-z]+)\.([0-9a-f]{4})$", re.I)
 _B36_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
@@ -76,7 +77,8 @@ def _baton_salt(data):
     root_node = (data.get("nodes") or {}).get(root_id) or {}
     created = str(root_node.get("created") or "")
     tidy_ver = int(data.get("tidy_ver", 0))
-    return "ma-baton-v1|%s|%d" % (created, tidy_ver)
+    uid = str(data.get("root_uid") or "legacy")
+    return "ma-baton-v2|%s|%s|%d" % (uid, created, tidy_ver)
 
 
 def _baton_sig(payload, salt):
@@ -137,13 +139,28 @@ def _parse_ts(ts_str):
         return 0.0
 
 
-def _should_decay(data, now_ts=None):
+def _decay_steps(data, now_ts=None):
+    """Return how many global -1 decay steps are due (0 = skip), capped per commit."""
     last = data.get("last_decay_ts") or ""
     cur = datetime.datetime.now().timestamp() if now_ts is None else float(now_ts)
+    if not last:
+        return 1
+    last_ts = _parse_ts(last)
+    if not last_ts:
+        return 1
+    elapsed = cur - last_ts
+    if elapsed <= 0:
+        return 0
+    steps = int(elapsed // (DECAY_COOLDOWN_HOURS * 3600))
     today = datetime.date.fromtimestamp(cur).isoformat()
-    if not last or last[:10] != today:
-        return True
-    return (cur - _parse_ts(last)) >= DECAY_COOLDOWN_HOURS * 3600
+    if last[:10] != today:
+        steps = max(1, steps)
+    return min(steps, MAX_DECAY_STEPS)
+
+
+def _should_decay(data, now_ts=None):
+    """Backward-compatible boolean wrapper; actual decay uses _decay_steps()."""
+    return _decay_steps(data, now_ts=now_ts) > 0
 
 
 def reinforce_chain(data, used_ids, self_gain=SELF_GAIN, ancestor_gain=ANCESTOR_GAIN, score_cap=SCORE_CAP):
@@ -288,7 +305,7 @@ def _node_label(data, nid):
     return "root" if nid == data.get("root", "root") else "%s %s" % (nid, (n.get("title") or "")[:16])
 
 
-def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, parent="", lang="zh", style="cli", now_ts=None):
+def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, parent="", lang="zh", style="cli", now_ts=None, valid_until=None):
     """在锁内对已加载的 data 执行结算（不落盘，由 run_step 统一单次落盘）:
     返回 (did_commit, commit_line, warns, commit_event)。"""
     lg = lang if lang in ("zh", "en") else "zh"
@@ -301,11 +318,11 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
     if par_redir:
         warns.append(T.tr(lg, "↳ 父节点 `%s` 已并入 `%s`，自动挂载到 `%s`",
                           "↳ Parent `%s` was merged into `%s`; attaching to `%s`") % (raw_parent, parent, parent))
-    if parent and parent != root_id and parent not in nodes:
+    if parent and parent != root_id and (parent not in nodes or nodes[parent].get("status") == "archived"):
         if is_mcp:
-            warns.append(T.tr(lg, "⚠ 忽略不存在的父节点 parent=%s", "⚠ Ignored missing parent=%s") % raw_parent)
+            warns.append(T.tr(lg, "⚠ 忽略无效/已归档的父节点 parent=%s", "⚠ Ignored invalid/archived parent=%s") % raw_parent)
         else:
-            warns.append(T.tr(lg, "⚠ 忽略不存在的父节点 -p %s", "⚠ Ignored missing parent -p %s") % raw_parent)
+            warns.append(T.tr(lg, "⚠ 忽略无效/已归档的父节点 -p %s", "⚠ Ignored invalid/archived parent -p %s") % raw_parent)
         parent = ""
     clean_refs = [r.strip() for r in (refs or []) if r and r.strip()]
     used_arg = []
@@ -324,6 +341,14 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
             warns.append(T.tr(lg, "⚠ 忽略不存在的旧节点 -u %s", "⚠ Ignored missing node(s) -u %s") % ",".join(bad_used))
 
     mode, target_id, title, summary, explicit_kws = parse_note(note_raw)
+    vu_provided = valid_until is not None
+    vu_new = ""
+    if vu_provided:
+        vu_new, vu_err = T.normalize_valid_until(valid_until)
+        if vu_err:
+            warns.append(T.tr(lg, "⚠ 忽略无效 valid_until=%s（需 YYYY-MM-DD）",
+                              "⚠ Ignored invalid valid_until=%s (expected YYYY-MM-DD)") % vu_err)
+            vu_provided = False
     if mode == "update" and target_id:
         orig_tid = target_id
         target_id, tid_redir = _resolve_merged(nodes, target_id, root_id)
@@ -335,11 +360,21 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
 
     if mode == "update" and target_id in nodes and target_id != root_id:
         n = nodes[target_id]
+        if summary or explicit_kws or clean_refs or parent or vu_provided:
+            T.record_revision(root, target_id, T.node_snapshot(n), "step_update")
         if summary:
             m_app = _APPEND_RE.match(summary)
-            if m_app and n.get("summary"):
+            if m_app:
                 extra = m_app.group(1).strip()
-                if extra and extra not in n["summary"]:
+                if not extra:
+                    warns.append(T.tr(
+                        lg,
+                        "⚠ 忽略空追加标记（摘要保持不变）",
+                        "⚠ Ignored empty append marker (summary unchanged)",
+                    ))
+                elif not n.get("summary"):
+                    n["summary"] = extra
+                elif extra not in n["summary"]:
                     sep = "；" if lg == "zh" else "; "
                     merged = n["summary"].rstrip("；;。.") + sep + extra
                     if len(merged) > T.SUMMARY_HARD_LIMIT:
@@ -367,6 +402,8 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
         for r in clean_refs:
             if r not in n["refs"]:
                 n["refs"].append(r)
+        if vu_provided:
+            n["valid_until"] = vu_new
         n["updated"] = T.today_str()
         touched_id = target_id
         action_msg = T.tr(lg, "已更新 %s", "Updated %s") % target_id
@@ -417,6 +454,7 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
             "seen": 0,
             "used": 0,
             "expires_when": "",
+            "valid_until": vu_new if vu_provided else "",
             "created": ts,
             "updated": ts,
             "last_used": "",
@@ -482,9 +520,14 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
 
     gained = reinforce_chain(data, all_used)
     pairs = co_use_link(data, all_used)
-    do_decay = force_decay or _should_decay(data, now_ts=now_ts)
-    if do_decay:
-        decayed = decay_all(data, skip=set(all_used) | set(gained.keys()))
+    decay_steps = 1 if force_decay else _decay_steps(data, now_ts=now_ts)
+    if decay_steps:
+        skip = set(all_used) | set(gained.keys())
+        for uid in all_used:
+            ancs = T.ancestors(data, uid)
+            if ancs and ancs[0] != root_id:
+                skip.add(ancs[0])
+        decayed = decay_all(data, step=decay_steps, skip=skip)
         data["last_decay_ts"] = (
             datetime.datetime.fromtimestamp(float(now_ts)).strftime("%Y-%m-%dT%H:%M:%S")
             if now_ts is not None else T.now_iso()
@@ -500,6 +543,7 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
         "used": all_used,
         "gained": gained,
         "decayed": decayed,
+        "decay_steps": decay_steps,
         "co_use_pairs": pairs,
     }
 
@@ -589,7 +633,7 @@ def _format_relay_footer(lg, style, alert_kind, next_step, new_baton, anchor_id,
     return lines
 
 
-def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent="", lang="auto", fallback_lang="", baton="", style="cli", now_ts=None):
+def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent="", lang="auto", fallback_lang="", baton="", style="cli", now_ts=None, valid_until=None):
     commit_line, warns, hint = None, [], ""
     clean_refs = [r.strip() for r in (refs or []) if r and r.strip()]
     has_note = bool((note or "").strip())
@@ -651,7 +695,8 @@ def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent=
             did_commit, commit_ev = False, None
             if has_commit:
                 did_commit, commit_line, warns, commit_ev = _commit_on_data(
-                    data, root, note, clean_refs, used, force_decay=force_decay, parent=parent, lang=lg, style=style, now_ts=now_ts
+                    data, root, note, clean_refs, used, force_decay=force_decay, parent=parent, lang=lg,
+                    style=style, now_ts=now_ts, valid_until=valid_until
                 )
                 if commit_ev:
                     touched_id = commit_ev.get("touched") or ""
@@ -743,7 +788,8 @@ def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent=
                 dt_s = (" " + dt) if dt else ""
                 ref_s = ", ".join((n.get("refs") or [])[:2]) or "-"
                 summ = (n.get("summary") or "")[:140]
-                print("- %s%s%s %s: %s | %s" % (badge, n["id"], dt_s, n["title"], summ, ref_s))
+                exp_s = T.tr(lg, " [已过期]", " [EXPIRED]") if T.is_expired(n) else ""
+                print("- %s%s%s %s: %s | %s%s" % (badge, n["id"], dt_s, n["title"], summ, ref_s, exp_s))
         else:
             print(T.tr(lg, "- (无相关记录)", "- (no matching memory)"))
         if readonly_fallback:
@@ -766,6 +812,50 @@ def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent=
 # ============================================================
 # 4. 只读体检
 # ============================================================
+def run_stats(root, lang="auto"):
+    data = T.load_tree(root, readonly=True)
+    evs = T.read_events(root)
+    lg = T.resolve_lang(lang, data=data)
+    queries = [e for e in evs if e.get("op") == "query"]
+    commits = [e for e in evs if e.get("op") == "step_commit"]
+    batons = {}
+    for e in evs:
+        b = e.get("baton")
+        if b:
+            batons[b] = batons.get(b, 0) + 1
+    hits = sum(1 for e in queries if e.get("core"))
+    shown = [len(e.get("shown") or []) for e in queries]
+    avg_shown = (sum(shown) / float(len(shown))) if shown else 0.0
+    used_counts, shown_counts = {}, {}
+    for e in commits:
+        for u in e.get("used") or []:
+            used_counts[u] = used_counts.get(u, 0) + 1
+    for e in queries:
+        for s in e.get("shown") or []:
+            shown_counts[s] = shown_counts.get(s, 0) + 1
+    print(T.tr(lg, "# Memory Anywhere 统计 (轮次 %d | 节点 %d | 事件 %d)",
+               "# Memory Anywhere Stats (round %d | nodes %d | events %d)") % (
+        int(data.get("round", 0)), len(data.get("nodes") or {}) - 1, len(evs)))
+    print(T.tr(lg, "- 查询: %d | 核心命中率 %.1f%% | 平均展示 %.2f 条",
+               "- Queries: %d | core hit rate %.1f%% | avg shown %.2f") % (
+        len(queries), (100.0 * hits / len(queries)) if queries else 0.0, avg_shown))
+    print(T.tr(lg, "- 写入: %d | used 总次数 %d | 平均 used %.2f",
+               "- Commits: %d | total used %d | avg used %.2f") % (
+        len(commits), sum(len(e.get("used") or []) for e in commits),
+        (sum(len(e.get("used") or []) for e in commits) / float(len(commits))) if commits else 0.0))
+    print(T.tr(lg, "- 接力棒状态: %s", "- Baton states: %s") % (
+        ", ".join("%s=%d" % (k, v) for k, v in sorted(batons.items())) or "-"))
+    if used_counts:
+        top_used = sorted(used_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        print(T.tr(lg, "- 最常被 used: %s", "- Most used: %s") % (
+            ", ".join("%s×%d" % (k, v) for k, v in top_used)))
+    if shown_counts:
+        top_shown = sorted(shown_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        print(T.tr(lg, "- 最常被召回: %s", "- Most recalled: %s") % (
+            ", ".join("%s×%d" % (k, v) for k, v in top_shown)))
+    return 0
+
+
 def run_health_check(root, lang="auto", fallback_lang=""):
     data = T.load_tree(root, readonly=True)
     lg = T.resolve_lang(lang, data=data, fallback=fallback_lang)
@@ -783,6 +873,8 @@ def run_health_check(root, lang="auto", fallback_lang=""):
             if not par or par not in nodes:
                 red.append(T.tr(lg, "✗ 孤儿节点 `%s`: 父 `%s` 不存在", "✗ Orphan node `%s`: parent `%s` missing") % (nid, par))
                 continue
+            if n.get("status") != "archived" and nodes[par].get("status") == "archived":
+                red.append(T.tr(lg, "✗ 活跃节点 `%s` 挂在已归档父节点 `%s` 下", "✗ Active node `%s` hangs under archived parent `%s`") % (nid, par))
             seen, cur = {nid}, par
             while cur and cur in nodes:
                 if cur in seen:
@@ -790,6 +882,14 @@ def run_health_check(root, lang="auto", fallback_lang=""):
                     break
                 seen.add(cur)
                 cur = nodes[cur].get("parent")
+            if n.get("merged_into"):
+                mi = n["merged_into"]
+                if mi not in nodes or mi == nid:
+                    red.append(T.tr(lg, "✗ `%s` 的 merged_into 目标无效: %s", "✗ Invalid merged_into target for `%s`: %s") % (nid, mi))
+                elif T.merged_into_cycle(nodes, nid, root_id):
+                    red.append(T.tr(lg, "✗ merged_into 链存在环: `%s`", "✗ merged_into cycle detected: `%s`") % nid)
+            if n.get("valid_until") and T.is_expired(n):
+                warn.append(T.tr(lg, "⚠ `%s` 已过期 (valid_until %s)", "⚠ `%s` expired (valid_until %s)") % (nid, n["valid_until"]))
             for r in n.get("refs") or []:
                 if r.startswith(("http://", "https://")):
                     continue
@@ -826,11 +926,15 @@ def run_archive(root, nid, lang="auto"):
                 print(T.tr(lg, "✗ 节点不存在或为根: %s", "✗ Node not found or is root: %s") % nid)
                 return 1
             n = nodes[nid]
+            kids, new_parent = T.promote_children(data, nid)
             n["status"] = "archived"
             n["updated"] = T.today_str()
             T.save_tree(data, root=root, rebuild_md=True)
-            T.log_event({"op": "archive", "id": nid}, root=root)
+            T.log_event({"op": "archive", "id": nid, "promoted": kids}, root=root)
             print(T.tr(lg, "✓ 已归档作废 `%s` (%s)", "✓ Archived `%s` (%s)") % (nid, n.get("title", "")[:30]))
+            if kids:
+                print(T.tr(lg, "  ↳ 已把 %d 个活跃子节点提升挂到 `%s`", "  ↳ Promoted %d active child(ren) to `%s`") % (
+                    len(kids), new_parent))
     except PermissionError:
         lg = T.resolve_lang(lang)
         print(T.tr(
@@ -941,6 +1045,14 @@ def self_check():
         chk(rc == 0 and "已更新 n-0001" in out and "检索:" not in out and "下一步:" in out, "更新并纯收尾含下一步提示")
         s_app = T.load_tree(tmp)["nodes"]["n-0001"]["summary"]
         chk("check-only" in s_app and "autoload" in s_app, "补充更新保留旧摘要")
+
+        # 3a) 空追加标记不得覆盖旧摘要
+        before_empty = T.load_tree(tmp)["nodes"]["n-0001"]["summary"]
+        for marker in ("补充", "补充：", "+", "+ "):
+            rc_e, out_e = run_cap(note="n-0001 %s" % marker, lang="zh")
+            chk(rc_e == 0 and "空追加" in out_e
+                and T.load_tree(tmp)["nodes"]["n-0001"]["summary"] == before_empty,
+                "空追加不覆盖:%r" % marker)
 
         # 3b) 标题边界: 节点号开头的标题不当成更新; 时间 10:30 不误拆; 仅 -r 提示
         chk(parse_note("n-0001与n-0002冲突：两者端口撞车")[0] == "add", "节点号标题不误判更新")
@@ -1168,6 +1280,187 @@ def self_check():
         d_conc = T.load_tree(tmp)
         chk(not errs and len(d_conc["nodes"]) == 1 + 5 + 6, "并发读写无异常无撞号")
 
+        # 6b) TREE.md 派生写失败不影响已提交的主数据
+        orig_render = T.render_markdown
+        def _fail_render(*_a, **_kw):
+            raise OSError("simulated read-only TREE.md")
+        T.render_markdown = _fail_render
+        ebuf_r = _io.StringIO()
+        try:
+            with contextlib.redirect_stderr(ebuf_r):
+                rc_rf, out_rf = run_cap(note="渲染失败降级测试：主数据必须保留")
+            m_rf = re.search(r"已存 (n-\d+)", out_rf)
+            chk(rc_rf == 0 and bool(m_rf) and m_rf.group(1) in T.load_tree(tmp)["nodes"]
+                and "TREE.md render failed" in ebuf_r.getvalue(), "TREE.md失败不失败主写入")
+        finally:
+            T.render_markdown = orig_render
+
+        # 6c) events.jsonl 派生写失败不影响已提交的主数据
+        evf = T.paths(tmp)["events"]
+        if os.path.isfile(evf):
+            os.remove(evf)
+        os.makedirs(evf)
+        ebuf_ev = _io.StringIO()
+        try:
+            with contextlib.redirect_stderr(ebuf_ev):
+                rc_ev, out_ev = run_cap(note="事件日志失败降级测试：主数据必须保留")
+            m_ev = re.search(r"已存 (n-\d+)", out_ev)
+            chk(rc_ev == 0 and bool(m_ev) and m_ev.group(1) in T.load_tree(tmp)["nodes"]
+                and "events.jsonl append failed" in ebuf_ev.getvalue(), "events失败不失败主写入")
+        finally:
+            if os.path.isdir(evf):
+                os.rmdir(evf)
+
+        # 6d) 健康检查必须发现 merged_into 环
+        cyc_root = T.mk_temp_dir("memanywhere_cycle_")
+        try:
+            dc = T.make_empty_tree()
+            dc["nodes"]["n-0001"] = dict(dc["nodes"]["root"], id="n-0001", parent="root",
+                                          title="A", keywords=["A"], summary="A", pin=False)
+            dc["nodes"]["n-0002"] = dict(dc["nodes"]["root"], id="n-0002", parent="root",
+                                          title="B", keywords=["B"], summary="B", pin=False)
+            dc["nodes"]["n-0001"].update(status="archived", merged_into="n-0002")
+            dc["nodes"]["n-0002"].update(status="archived", merged_into="n-0001")
+            dc["next_id"] = 3
+            T.save_tree(dc, root=cyc_root)
+            buf_cyc = _io.StringIO()
+            with contextlib.redirect_stdout(buf_cyc):
+                rc_cyc = run_health_check(cyc_root, lang="en")
+            chk(rc_cyc == 1 and "merged_into cycle" in buf_cyc.getvalue(), "健康检查发现merged_into环")
+        finally:
+            shutil.rmtree(cyc_root, ignore_errors=True)
+
+        # 6e) valid_until / 修订历史 / 按时间比例衰减
+        p3 = T.mk_temp_dir("memanywhere_phase3_")
+        try:
+            T.save_tree(T.make_empty_tree(), root=p3)
+            with contextlib.redirect_stdout(_io.StringIO()):
+                rc_p3 = run_step(p3, note="失效测试：旧结论仅用于验证", valid_until="2000-01-01", lang="en")
+            d3 = T.load_tree(p3)
+            chk(rc_p3 == 0 and d3["nodes"]["n-0001"].get("valid_until") == "2000-01-01", "valid_until写入")
+            b3q = _io.StringIO()
+            with contextlib.redirect_stdout(b3q):
+                run_step(p3, q="失效测试", lang="en")
+            chk("[EXPIRED]" in b3q.getvalue(), "过期节点召回标注")
+            with contextlib.redirect_stdout(_io.StringIO()):
+                run_step(p3, note="n-0001 更新后的结论", valid_until="", lang="en")
+            d3 = T.load_tree(p3)
+            chk(d3["nodes"]["n-0001"]["summary"] == "更新后的结论"
+                and d3["nodes"]["n-0001"].get("valid_until") == "", "valid_until清除并更新")
+            revs = T.read_revisions(p3, "n-0001")
+            chk(any("旧结论" in ((r.get("snapshot") or {}).get("summary") or "") for r in revs), "更新前摘要进入修订历史")
+            b3s = _io.StringIO()
+            with contextlib.redirect_stdout(b3s):
+                T.cmd_show(argparse.Namespace(root=p3, id="n-0001", lang="en"))
+            chk("History (last" in b3s.getvalue() and "旧结论" in b3s.getvalue(), "show显示修订历史")
+            # 按时间比例衰减：上次衰减 13 小时前 → 本次补 2 步
+            with contextlib.redirect_stdout(_io.StringIO()):
+                run_step(p3, note="第二个节点：用于时间衰减测试", parent="root", lang="en")
+            d3 = T.load_tree(p3)
+            d3["nodes"]["n-0002"]["score"] = 10
+            t_fixed = 1797000000.0
+            d3["last_decay_ts"] = datetime.datetime.fromtimestamp(
+                t_fixed - 13 * 3600).strftime("%Y-%m-%dT%H:%M:%S")
+            T.save_tree(d3, root=p3, rebuild_md=False)
+            with contextlib.redirect_stdout(_io.StringIO()):
+                run_step(p3, note="第三个节点：触发按时间衰减", parent="root", now_ts=t_fixed, lang="en")
+            chk(T.load_tree(p3)["nodes"]["n-0002"]["score"] == 8, "按时间比例衰减(13h→2步)")
+            t_cross = datetime.datetime(2026, 12, 14, 0, 5, 0).timestamp()
+            t_prev_day = datetime.datetime(2026, 12, 13, 23, 55, 0).timestamp()
+            d_cross = {"last_decay_ts": datetime.datetime.fromtimestamp(t_prev_day).strftime("%Y-%m-%dT%H:%M:%S")}
+            chk(_decay_steps(d_cross, now_ts=t_cross) == 1, "跨日至少1步衰减")
+        finally:
+            shutil.rmtree(p3, ignore_errors=True)
+
+        # 6f) 归档父节点时提升活跃子节点 + 健康检查发现坏挂载 + step 拒绝归档父节点
+        ap_root = T.mk_temp_dir("memanywhere_archive_parent_")
+        try:
+            T.save_tree(T.make_empty_tree(), root=ap_root)
+            with contextlib.redirect_stdout(_io.StringIO()):
+                run_step(ap_root, note="父节点：待归档", parent="root", lang="zh")
+            with contextlib.redirect_stdout(_io.StringIO()):
+                run_step(ap_root, note="子节点：应被提升", parent="n-0001", lang="zh")
+            buf_ar = _io.StringIO()
+            with contextlib.redirect_stdout(buf_ar):
+                rc_ar = run_archive(ap_root, "n-0001", lang="zh")
+            da_arch = T.load_tree(ap_root)
+            chk(rc_ar == 0 and da_arch["nodes"]["n-0002"]["parent"] == "root"
+                and "提升" in buf_ar.getvalue(), "归档父节点提升活跃子节点")
+            buf_pa = _io.StringIO()
+            with contextlib.redirect_stdout(buf_pa):
+                run_step(ap_root, note="不应挂到归档父节点：新节点", parent="n-0001", lang="zh")
+            chk(T.load_tree(ap_root)["nodes"]["n-0003"]["parent"] != "n-0001"
+                and "忽略无效/已归档的父节点" in buf_pa.getvalue(), "step拒绝归档父节点")
+            da_bad = T.load_tree(ap_root)
+            da_bad["nodes"]["n-0004"] = dict(da_bad["nodes"]["root"], id="n-0004", parent="n-0001",
+                                              title="坏挂载", keywords=["坏"], summary="应报红", pin=False)
+            da_bad["next_id"] = 5
+            T.save_tree(da_bad, root=ap_root, rebuild_md=False)
+            buf_hc2 = _io.StringIO()
+            with contextlib.redirect_stdout(buf_hc2):
+                rc_hc2 = run_health_check(ap_root, lang="en")
+            chk(rc_hc2 == 1 and "archived parent" in buf_hc2.getvalue(), "健康检查发现活跃节点挂归档父")
+        finally:
+            shutil.rmtree(ap_root, ignore_errors=True)
+
+        # 6g) baton 盐绑定数据根唯一标识；不同 root 互不认
+        ba_root = T.mk_temp_dir("memanywhere_baton_a_")
+        bb_root = T.mk_temp_dir("memanywhere_baton_b_")
+        try:
+            T.save_tree(T.make_empty_tree(), root=ba_root)
+            T.save_tree(T.make_empty_tree(), root=bb_root)
+            bat_salt = issue_baton(T.load_tree(ba_root), 1, now_ts=t0 + 120)
+            chk(verify_baton(T.load_tree(bb_root), bat_salt, now_ts=t0 + 180)["state"] == "invalid",
+                "不同root的baton互不认")
+            chk(verify_baton(T.load_tree(ba_root), bat_salt, now_ts=t0 + 180)["state"] == "ok",
+                "同root的baton有效")
+        finally:
+            shutil.rmtree(ba_root, ignore_errors=True)
+            shutil.rmtree(bb_root, ignore_errors=True)
+
+        # 6h) 已封顶的直接父节点不因同轮衰减掉分
+        cap_root = T.mk_temp_dir("memanywhere_cap_")
+        try:
+            dcapp = T.make_empty_tree()
+            dcapp["nodes"]["n-0001"] = dict(dcapp["nodes"]["root"], id="n-0001", parent="root",
+                                            title="父", keywords=["父"], summary="父", pin=False, score=SCORE_CAP)
+            dcapp["nodes"]["n-0002"] = dict(dcapp["nodes"]["root"], id="n-0002", parent="n-0001",
+                                            title="子", keywords=["子"], summary="子", pin=False, score=0)
+            dcapp["next_id"] = 3
+            T.save_tree(dcapp, root=cap_root)
+            with contextlib.redirect_stdout(_io.StringIO()):
+                run_step(cap_root, used="n-0002", force_decay=True, lang="zh")
+            chk(T.load_tree(cap_root)["nodes"]["n-0001"]["score"] == SCORE_CAP, "封顶父节点不因同轮衰减掉分")
+        finally:
+            shutil.rmtree(cap_root, ignore_errors=True)
+
+        # 6i) 进程级文件锁压力测试（4 个独立进程并发写）
+        import subprocess
+        proc_root = T.mk_temp_dir("memanywhere_procs_")
+        try:
+            T.save_tree(T.make_empty_tree(), root=proc_root)
+            procs = []
+            for i in range(4):
+                procs.append(subprocess.Popen(
+                    [sys.executable, "-B", os.path.abspath(__file__), "--root", proc_root,
+                     "-n", "进程并发%d：测试跨进程锁" % i],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            codes = [p.wait(timeout=30) for p in procs]
+            dp = T.load_tree(proc_root)
+            chk(all(c == 0 for c in codes) and len(dp["nodes"]) == 5, "进程并发锁写不丢节点")
+        finally:
+            shutil.rmtree(proc_root, ignore_errors=True)
+
+        # 6j) --stats 与 --explain-query
+        buf_st = _io.StringIO()
+        with contextlib.redirect_stdout(buf_st):
+            rc_st = run_stats(tmp, lang="zh")
+        chk(rc_st == 0 and "查询" in buf_st.getvalue() and "接力棒" in buf_st.getvalue(), "stats输出")
+        buf_ex = _io.StringIO()
+        with contextlib.redirect_stdout(buf_ex):
+            rc_ex = T.cmd_explain(argparse.Namespace(root=tmp, q="Godot", lang="zh"))
+        chk(rc_ex == 0 and "查询解释" in buf_ex.getvalue() and "最终入选" in buf_ex.getvalue(), "explain输出")
+
         # 7) 体检绿
         with contextlib.redirect_stdout(_io.StringIO()):
             chk(run_health_check(tmp) == 0, "体检通过")
@@ -1194,6 +1487,7 @@ def main(argv=None):
     ap.add_argument("-u", "--used", default="", help="Used node IDs from prior step (comma-separated)")
     ap.add_argument("-p", "--parent", default="", help="Explicit parent node ID (with -n; reparents on update)")
     ap.add_argument("-b", "--baton", default="", help="Stateless relay baton from previous step (omit on fresh window)")
+    ap.add_argument("--valid-until", dest="valid_until", default=None, help="Optional YYYY-MM-DD validity end date ('' clears on update)")
     ap.add_argument("--root", default=T.DEFAULT_ROOT, help="Memory tree data root directory")
     ap.add_argument("--lang", default=T.DEFAULT_LANG, choices=T.VALID_LANGS, help="Output language: auto (follow chat), zh, or en")
     ap.add_argument("--force-decay", action="store_true", help="Force one global decay ignoring 6h cooldown")
@@ -1202,6 +1496,8 @@ def main(argv=None):
     ap.add_argument("--check", action="store_true", help="Run read-only integrity check")
     ap.add_argument("--archive", default="", help="Archive/deprecate a node ID in one step")
     ap.add_argument("--print-config", action="store_true", help="Print ready-to-paste MCP client configs")
+    ap.add_argument("--stats", action="store_true", help="Show event/recall statistics")
+    ap.add_argument("--explain-query", dest="explain_query", default="", help="Explain scoring for a query")
     ap.add_argument("--self-check", action="store_true", help="Run self-check suite (incl. concurrent lock test)")
     a = ap.parse_args(argv)
 
@@ -1209,6 +1505,10 @@ def main(argv=None):
         return self_check()
     if a.print_config:
         return print_config(a.root, lang=a.lang)
+    if a.stats:
+        return run_stats(a.root, lang=a.lang)
+    if a.explain_query:
+        return T.cmd_explain(argparse.Namespace(root=a.root, q=a.explain_query, lang=a.lang))
     try:
         if a.view:
             return T.cmd_view(argparse.Namespace(root=a.root, depth=3, max_bytes=3200, lang=a.lang))
@@ -1222,7 +1522,8 @@ def main(argv=None):
         lg = T.resolve_lang(a.lang)
         print(T.tr(lg, "⚠ 记忆树忙，请稍后重试", "⚠ Memory tree busy, please retry shortly"))
         return 1
-    return run_step(a.root, q=a.q, note=a.note, refs=a.ref, used=a.used, force_decay=a.force_decay, parent=a.parent, lang=a.lang, baton=a.baton)
+    return run_step(a.root, q=a.q, note=a.note, refs=a.ref, used=a.used, force_decay=a.force_decay,
+                    parent=a.parent, lang=a.lang, baton=a.baton, valid_until=a.valid_until)
 
 
 if __name__ == "__main__":
