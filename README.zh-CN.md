@@ -18,28 +18,101 @@
 
 现有 AI 记忆方案大多落在三个坑里：① 往上下文硬塞数千 Token 原始对话日志；② 绑死单个客户端的 Hook 机制，换工具就废；③ 需要配向量库、SQLite 二进制扩展或云服务。
 
-**Memory Anywhere 的架构目标很纯粹：极致的轻量与兼容性——只用零依赖的轻量脚本，实现持续、无感、低负担的长期记忆。** 不起守护进程、不装向量库、不写客户端 Hook，而是靠单次脚本/MCP 调用完成「结算 + 检索」，并由**返回值自带动态提示**（`[下一步]` 语法、软纠偏、`🌿` 整理信号）引导 AI 自行维持闭环。对**个人开发者**而言，这一架构优势尤为突出：不需要任何复杂的环境依赖，克隆即用，在不同终端、IDE 和多个 AI 客户端之间切来切去，始终无缝共用同一棵本地记忆树。
-
 | 方案类型 | 依赖要求 | 存什么 | 召回成本与机制 | 跨客户端成本 |
 |---|---|---|---|---|
 | **MemTree（论文实现）** | LLM + Embedding API | 生成摘要 + 向量 | 每次读写都要调外部模型 | 高（API Key 与管线） |
 | **原文存档库（如 mnemotree）** | SQLite + FTS5 + `sqlite-vec` | 原始对话全文 | 单次塞入最高 ~8k tokens 原文 | 中（需二进制扩展） |
 | **Git / Hook 记忆（如 memoir）** | SDK + 客户端 Hook | 分仓事实 + 分支历史 | Hook 注入 + 语义合并冲突 | 高（绑客户端/分仓割裂） |
 | **扁平 MCP 图谱 / Mem0** | 向量库 / 云服务或扁平 JSONL | 三元组或文本块 | 暴露 8–15 个 CRUD 工具，图谱易膨胀 | 中–高 |
-| **Memory Anywhere** | **纯 Python 3 标准库（零依赖）** | **指针卡片（1–2 句结论 + 文件/URL 指针）** | **单次调用（`step` / `memory_step`），≤3 条（~200–400 tokens）+ 返回值动态提示自举** | **零 Hook，随处可用** |
+| **Memory Anywhere** | **纯 Python 3 标准库（零依赖）** | **指针卡片（1–2 句结论 + 文件/URL 指针）** | **单次调用（`step` / `memory_step`），≤4 条（~200–500 tokens）** | **零 Hook，随处可用** |
 
 ### 核心设计特点
 
-1. **指针优先，极低 Token 税（~200–400 Tokens/次）**  
+1. **指针优先，极低 Token 税（~200–500 Tokens/次）**  
    节点只存 `标题 + 关键词 + 1–2 句结论 + refs 指针`，详录正文留在项目目录或 `work/`。使用「补充」追加超过 300 字时，旧摘要会自动移入 `work/notes/<id>.md` 并挂为 `ref`（仍可被正文兜底搜到），彻底防止摘要膨胀成大段日志。
-2. **零 Hook、单命令原子步进闭环**  
-   彻底告别各客户端五花八门且拖慢工具调用的 Hook。用一次调用（`step.py` 或 MCP `memory_step`）原子完成 **结算上一步 → 链路加分 → 共现连边 → 检索下一步**，全局提示词只需 **5 行**。
-3. **返回值自带动态反馈（按需下发，零常驻提示词膨胀）**  
-   不用把长篇使用手册和整理规则塞进 `CLAUDE.md` / `AGENTS.md`，工具回显直接做「按需自举」：检索末尾自带 1 行 `[下一步]` 语法提示（MCP 下自动改写为 `memory_step(...)` 写法）；`⚠` 软纠偏只在命中场景时浮现（改挂父节点、高相似去重、摘要偏长/超长溢出、只读沙箱降级，平时完全静默）；仅在新增节点或宽枝达到阈值（`≥30` 新节点或单枝 `≥12` 子节点）时才提示 `🌿 [建议整理]`，并明确提醒日常任务跳过、另开会话整理，不打断手头工作。
-4. **树形归类 + 跨枝联想反回音室（2 核心 + 1 跨枝/冷枝）**  
-   树位置只表达**主题归属**（自动挂载防链表化：深层叶子改挂兄弟、最深 3 层，支持 `-p` 随时改挂）；热分只负责**排序**（仅回传直接父节点 `+1` + 6h 冷却衰减）。每次检索返回 **≤2 核心**（元数据 + 本地 `refs` 正文兜底）+ **1 跨枝联想或冷枝打捞**，主动唤醒跨项目的隐性关联。
-5. **多会话并发安全、人类可读、自维护**  
+2. **零 Hook、单命令自举步进 + 无状态接力棒（`baton`）**  
+   彻底告别各客户端五花八门且拖慢工具调用的 Hook。用一次调用（`step.py` 或 MCP `memory_step`）原子完成 **存档本轮结论 → 链路加分 → 共现连边 → 检索下一步**，返回值末尾自带状态感知的 1 行 `下一步:` 提示与 3 段无状态接力棒（`s<步数>.<时间>.<4位校验码>`）——正常连续推进静默不打扰（每 6 步附 1 行周期提醒），写入时掉棒、篡改、隔夜超时或树刚整理过会自动注入精简规则校准（新窗口首次纯检索不带棒时静默签发 `s1`），全局提示词只需 **5 条规则**。
+3. **树形归类 + 跨枝联想反回音室（3 核心 + 1 跨枝/冷枝）**  
+   树位置只表达**主题归属**（自动挂载防链表化：深层叶子改挂兄弟、最深 3 层，支持 `-p` 随时改挂）；热分只负责**排序**（仅回传直接父节点 `+1` + 6h 冷却衰减）。每次检索返回 **≤3 核心**（元数据 + 本地 `refs` 正文兜底）+ **1 跨枝联想或冷枝打捞**，主动唤醒跨项目的隐性关联。
+4. **多会话并发安全、人类可读、自维护**  
    跨平台可重入文件锁（Windows `msvcrt` / POSIX `fcntl` + 线程锁）保护读写；每次落盘同步生成可读大纲 `memory/TREE.md`；内置 `tidy.py` 巡检重复、挂错、宽枝、过深链、摘要过时与关键词膨胀，支持自动备份和一键 `undo`。
+5. **推荐按阶段多开新窗口接力（防止长会话注意力丢失）**  
+   对话一长，模型注意力必然被历史噪音稀释，不仅费 Token，还容易忘掉开头规则或出现幻觉。Memory Anywhere 刻意提倡 **“干完一个里程碑就新开干净窗口”** 的工作流：每完成一个关键阶段就即刻写入核心结论与 `refs` 文件指针，新窗口开场用 `step` / `memory_step` 一键捞回结论并按指针读最新正本，用满格注意力无缝续接。
+
+---
+
+## `step` 步进工作流与原理
+
+### 1. 双动作接力循环
+
+`step.py`（及 MCP `memory_step`）不再依赖“等收尾再总结”，而是收敛为两个极简原子动作：**新话题带 `query`（查）**、**每过一个里程碑当轮带 `note`（存档）**；两者同轮撞上时合为一次调用。
+
+```mermaid
+flowchart TD
+    Start(["开场 / 新窗口"]) --> Recall["① 仅检索（Recall）<br/>query='话题词 风险词'"]
+    Recall --> Work["执行任务"]
+    Work --> Next{"本轮结束时状态？"}
+
+    Next -.->|"无新经验 · 同题追问/闲聊"| Work
+    Next -->|"无新经验 · 切新话题"| Recall
+    Next ==>|"有里程碑 · 暂不切题"| Save["② 仅存档（Checkpoint）<br/>note + refs + used"]
+    Next ==>|"有里程碑 · 切下个话题"| Both["③ 存档 + 查下一步（Relay）<br/>note + refs + used + query"]
+
+    Save --> EndOrCont{"继续还是换窗？"}
+    EndOrCont -.->|"继续当前任务"| Work
+    EndOrCont -->|"收尾 / 换新窗口接力"| End(["结束本会话"])
+
+    Both ==>|"带着新记忆进入下个任务"| Work
+```
+
+### 2. 单次调用内部流水线（原子加锁）
+
+每次调用 `step` / `memory_step` 在同一把锁内按顺序完成：
+
+1. **跨平台锁与只读降级**：获取可重入文件锁（Windows `msvcrt` / POSIX `fcntl` + 线程锁）；若在受限沙箱里无写权限，纯检索自动降级为无锁只读。
+2. **写入结算阶段（传入 `note` 或 `used`）**：
+   - 解析 `标题：摘要 [词1,词2]`（或按 `n-xxxx` 替换 / `补充：` 追加更新旧节点；若旧节点已在整理中并入新节点，自动沿 `merged_into` 跟随）。
+   - 防链表化自动挂父（树深上限 3 层，深层叶子改挂兄弟；挂错可随时用 `-p` 改挂）。
+   - 摘要追加超过 `300` 字时，自动把旧摘要溢出到 `work/notes/<id>.md` 并挂为 `ref`，保持主树轻量。
+   - 执行热分更新（新节点 `+3`、用到的旧节点加分、仅直接父节点 `+1`）、建立共现连边（`links`）、执行 `6h` 冷却衰减，最后原子写盘 `memory/tree.json` 并渲染可读大纲 `memory/TREE.md`。
+3. **三区检索与无状态接力棒签发**：
+   - 传入 `query` 时切分多角度关键词，融合元数据与 `refs` 本地正文兜底打分，返回 **≤3 核心 + 1 跨枝联想或冷枝打捞**。
+   - 校验并签发 3 段无状态接力棒（`-b` / `baton`，零额外本地文件，天然支持多窗口与子代理并发；盐值混入 `tidy_ver`，整理后旧窗口老棒自动失效刷新）：正常接力静默递增（每 6 步附 1 行 `周期提醒(s6):`）；写入掉棒、无效或跨日超时按需注入 `校准:` 或 `刷新:`（纯查询首次不带棒时静默签发 `s1`），末尾附状态感知的 `下一步:` 提示与按需 `建议整理:`。
+
+### 3. 无状态接力令牌（零 Hook 防漂移机制）
+
+长对话中模型容易触发 **Lost-in-the-Middle（中间信息注意力衰减）**——开场规则被大量代码和日志稀释后，开始漏调记忆、写流水账或沿用过期上下文。Memory Anywhere **不依赖客户端 Hook、不落盘任何 session 文件**，通过一枚由各窗口上下文自行托管的 **3 段自校验无状态接力棒**完成防漂移：
+
+```text
+s<步数>.<36进制分钟>.<4位校验码>    # 例：s2.1k9f.a4c2（仅 ~12 字符，约 2–3 Token）
+```
+
+- **`s<步数>`**：连续接力计数（`s1` → `s2` → …）。服务端完全无状态，多窗口与子代理各自携带自己的令牌，天然隔离、互不覆盖。
+- **`<36进制分钟>`**：以 `2024-01-01 UTC` 为起点的分钟级时间戳，用于检测长时间静默或跨自然日。
+- **`<4位校验码>`**：混入 `root.created` 与 `tidy_ver` 盐值的 SHA-256 截断签名——既防模型抄错/胡编，也能在 `tidy.py` 整理或 `undo` 回滚后自动让旧窗口的老令牌失效。
+
+**分级 Fail-Open 纠偏策略**（永不阻断正常读写，仅在工具返回值末尾——即大模型注意力最强的位置——按需注入不同强度的提醒）：
+
+| 状态 | 触发条件 | 纠偏动作 |
+| :--- | :--- | :--- |
+| **正常推进（`ok`）** | 验签通过且非周期步 | 静默输出极简 1 行 `下一步:`（含新 `baton`） |
+| **周期提醒（`remind`）** | 每连续接力 6 步（`s6`、`s12`…） | 附 1 行 `周期提醒(s6):`，对抗长对话规则稀释 |
+| **超时/跨日（`stale`）** | 间隔 ≥ 60 分钟或跨自然日 | 输出 `刷新:`（提醒先核对磁盘最新文件）并重置 `s1` |
+| **掉棒/失效（`calibrate`）** | 写入漏传、篡改或 `tidy_ver` 变更 | 输出 2 行 `校准:`（重申 5 类边界与反流水账）并重置 `s1` |
+
+配合 **`merged_into` 自动跟随**，即使旧窗口里还记着整理前被合并掉的老节点 ID，后续更新、`used` 加分与挂父也会自动重定向到存活目标节点，不丢数据、不报错。
+
+### 4. 长会话换窗接力指南（为什么新窗口经验质量更高）
+
+跑了 30–50 轮的长会话里，上下文堆满了过期报错和反复试错的旧代码，模型不仅容易忘掉开头规则，还常把改过几版的旧实现记混。**新开干净窗口接力反而质量更高**：新会话零噪音、注意力 100% 满格，通过 `memory_step` 精准捞回 1–2 句硬结论，再按 `refs` 直接读取磁盘最新正本，决策更稳、更省 Token。
+
+如果任务做到一半上下文过长、需要中途换窗且不想丢中间进度，按两步交接即可：
+
+1. **写一份交接清单并存档**：在当前窗口让 AI 把「已完成 / 未完成 / 关键文件路径 / 已确认坑点」写入项目 `TODO.md` 或 `work/notes/handoff.md`，并调用 `memory_step(note="...", refs=["交接清单路径"])` 落盘。
+2. **新开窗口，首句带上具体项目/任务关键词即可**（无需手写 `memory_step`，带上关键词就会自动触发开场检索，只要避免只发「继续」两个字）：
+   ```text
+   继续推进 <项目名/任务关键词>：先核对交接清单和最新代码，然后接着完成下一项未完成任务。
+   ```
 
 ---
 
@@ -58,48 +131,35 @@ python -B mcp_server.py --self-check
 ```
 
 > **建议**：通过 `--root ~/.memory-anywhere` 或环境变量 `MEMORY_ANYWHERE_ROOT` 把个人记忆目录放在代码仓库之外（`memory/` 与 `work/` 默认已在 `.gitignore` 中忽略，防误提交隐私）。  
-> **输出语言（`--lang`）**：CLI 与 MCP 回显均支持中英双语（`auto` | `zh` | `en`），默认 `auto` 自动跟随当前对话语言；安装配置时可通过 `--lang zh` / `--lang en`（配合 `--print-config` 会自动写入配置）或环境变量 `MEMORY_ANYWHERE_LANG` 锁定语言。
+> **输出语言（`--lang`）**：CLI 与 MCP 回显均支持中英双语（`auto` | `zh` | `en`），默认 `auto` 自动跟随当前对话语言；安装配置时可通过 `--lang zh` / `--lang en`（`--print-config` 会把这些参数带进打印出的配置，但不会修改任何本机文件）或环境变量 `MEMORY_ANYWHERE_LANG` 锁定语言。
 
 ### 2. 日常 CLI 用法（全在一个 `step.py` 里）
 
 ```bash
-# ① 开场 / 切题（只搜下一步，逗号或空格分隔均可；返回 2 核心 + 1 跨枝联想/冷枝）
+# ① 开场 / 切题（只搜下一步，逗号或空格分隔均可；返回 ≤3 核心 + 1 跨枝联想/冷枝）
 python step.py --root ~/.memory-anywhere "Godot 无头 报错"
 
-# ② 记新坑 + 搜下一步（单次加锁原子结算并检索）
+# ② 记新经验 + 搜下一步（单次加锁原子结算并检索；带回上次的 -b 接力棒）
 python step.py --root ~/.memory-anywhere "CI 打包" \
+  -b "<接力棒>" \
   -n "Godot无头报错：首次check-only前须先--import [Godot,headless,import]" \
   -r "/path/to/project.godot" \
   -u n-0001
 
 # ③ 更新旧节点（以 n-xxxx 开头；加 "+" 或 "补充：" 追加，否则替换原摘要）
 python step.py --root ~/.memory-anywhere "下个话题" \
+  -b "<接力棒>" \
   -n "n-0001 补充：新增 autoload 后也要重跑 --import"
 
-# ④ 收尾仅结算（省略查询词即可；无新坑可只传 -u 给旧节点加分）
-python step.py --root ~/.memory-anywhere -n "标题：1-2句结论" -r "/abs/path" -u n-0001
-python step.py --root ~/.memory-anywhere -u n-0001
+# ④ 有新结论即刻仅写入（省略查询词即可；无新坑可只传 -u 给旧节点加分）
+python step.py --root ~/.memory-anywhere -b "<接力棒>" -n "标题：1-2句结论" -r "/abs/path" -u n-0001
+python step.py --root ~/.memory-anywhere -b "<接力棒>" -u n-0001
 
 # ⑤ 指定或随手修正挂载父节点（新增指定 / 配合 n-xxxx 挪位）
 python step.py --root ~/.memory-anywhere -n "n-0012" -p n-0047
 ```
 
-**返回值示例（CLI 中文对话，`auto` 自动跟随语言）：**
-
-```text
-[结算 #42] 新增 `n-0018`(父:n-0001 Godot工具链，挂错可 -n "n-0018" -p 正确父id) | 加分:n-0018(+3→3),n-0001(+1→12) | 衰减:跳过(6h内)
-  ⚠ 与 `n-0006`(CI重建缓存避坑) 相似(58%)，同主题下次可直接 `-n "n-0006 新结论"`
-[检索] CI / 打包
-- `n-0006` [2026-12-11] CI重建缓存避坑 — 无头代码生成前先清构建目录，再执行 make -B -j | /path/to/ci_build.py
-- [跨枝联想] `n-0011` [2026-12-08] 协议矩阵迁移检查清单 — 更新协议矩阵后须复核生成的绑定文件 | work/2026-11-26-migration.md
-[下一步] 切题/下阶段: `python step.py "新话题" [-n "标题：结论" -r "路径" -u "旧id"]` | 结束仅结算: 省略查询词
-🌿 [建议整理] 距上次整理新增 30 个节点，1 个宽枝(如 `n-0001` 有 12 子) → 找空档另开一个整理任务跑 `python tidy.py`（日常任务无需处理）
-```
-
-> **返回值动态反馈说明（未触发时完全静默，零常驻 Token 负担）**：
-> - **`[下一步]`**：检索末尾自动附带下阶段调用语法；经由 MCP 调用时，`mcp_server.py` 会自动改写为 `调用 memory_step(query=..., note=..., refs=[...], used=...)`，免去模型死记长规范。
-> - **`🌿 [建议整理]`**：仅在距上次整理新增 `≥30` 个节点或单枝直接子节点达 `≥12` 个时浮现，且明确指示模型「日常任务无需处理，找空档另开整理会话」，不打断主线工作。
-> - **非拦截软纠偏（`⚠` 与改挂提示）**：仅在命中具体情形时当场给出一步修正指令——自动挂载防偏位（`-p 正确父id`）、新增与旧节点高相似（`≥45%`）、摘要超 `200` 字提醒 / 追加超 `300` 字自动溢出至 `work/notes/<id>.md`，以及只读沙箱降级提示。
+新窗口首次调用不带 `-b`/`baton`；之后每次原样传回上轮输出的新 baton。照抄示例或伪造的 baton 会验签失败并触发 `校准:`。
 
 ### 3. 低频维护命令
 
@@ -109,7 +169,7 @@ python step.py --root ~/.memory-anywhere --show n-0001    # 查看单节点详�
 python step.py --root ~/.memory-anywhere --check          # 只读完整性与断链体检
 python step.py --root ~/.memory-anywhere --archive n-0012 # 一步作废/归档误记或过期节点
 python step.py --root ~/.memory-anywhere --print-config   # 按当前机器绝对路径打印可复制的 MCP 配置
-python step.py --root ~/.memory-anywhere --tidy           # 只读整理报告（出现 🌿 建议整理 时再跑）
+python step.py --root ~/.memory-anywhere --tidy           # 只读整理报告（出现 建议整理 时再跑）
 python step.py --root ~/.memory-anywhere --tidy --apply   # 备份后归档沉寂叶子与修剪弱联想
 python step.py --root ~/.memory-anywhere --tidy undo      # 一键回滚到最近备份
 ```
@@ -120,7 +180,7 @@ python step.py --root ~/.memory-anywhere --tidy undo      # 一键回滚到最�
 
 CLI 与 MCP 共用同一把跨平台文件锁，可在多个客户端和子代理间自由混用。
 
-### 方式 A：MCP 接入（推荐 Claude Desktop / Cursor / Antigravity / Windsurf / Cline）
+### 方式 A：MCP 接入（推荐 Claude Desktop / Cursor / Antigravity / Windsurf / ZCode / Cline）
 
 提供 3 个工具，并内置标准 MCP `annotations`（`memory_show` / `memory_view` 标为 `readOnlyHint: true`，支持该规范的客户端可免弹权限确认）：`memory_step`（结算+检索）、`memory_show`（单节点详情）、`memory_view`（树冠工作台/体检）。
 
@@ -138,7 +198,7 @@ python step.py --root ~/.memory-anywhere --lang zh --print-config
 claude mcp add --scope user memory-anywhere -- python -B "/abs/path/to/memory-anywhere/mcp_server.py" --root "/abs/path/to/.memory-anywhere"
 ```
 
-然后将 [GLOBAL_PROMPT.md](GLOBAL_PROMPT.md) 中的 5 行规则追加到 `~/.claude/CLAUDE.md`（可选：把 [skills/memory-anywhere/SKILL.md](skills/memory-anywhere/SKILL.md) 复制到 `~/.claude/skills/memory-anywhere/SKILL.md`）。
+然后将 [GLOBAL_PROMPT.md](GLOBAL_PROMPT.md) 中的 5 条规则追加到 `~/.claude/CLAUDE.md`（可选：把 [skills/memory-anywhere/SKILL.md](skills/memory-anywhere/SKILL.md) 复制到 `~/.claude/skills/memory-anywhere/SKILL.md`）。
 
 **Antigravity（Settings → MCP 管理器 vs 插件目录）：**
 
@@ -153,6 +213,22 @@ claude mcp add --scope user memory-anywhere -- python -B "/abs/path/to/memory-an
     "memory-anywhere": {
       "command": "python",
       "args": ["-B", "/abs/path/to/memory-anywhere/mcp_server.py", "--root", "/abs/path/to/.memory-anywhere"]
+    }
+  }
+}
+```
+
+**ZCode 专用写法（`~/.zcode/cli/config.json`）：**
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "memory-anywhere": {
+        "type": "stdio",
+        "command": "python",
+        "args": ["-B", "/abs/path/to/memory-anywhere/mcp_server.py", "--root", "/abs/path/to/.memory-anywhere"]
+      }
     }
   }
 }
@@ -175,11 +251,13 @@ claude mcp add --scope user memory-anywhere -- python -B "/abs/path/to/memory-an
         failOnStartupError: true
 ```
 
-> **安全与避坑**：务必显式通过 `--root` 或环境变量 `MEMORY_ANYWHERE_ROOT` 把数据目录放在代码目录之外，工具参数刻意不暴露 `root` 以防提示注入改写目录；在受限写入沙箱（如 DSH 默认 `workspace-write` 会话）中，写入请走 MCP `memory_step`，只读 CLI 命令（`--check` / `--view` / `--show` / 纯检索）会自动无锁只读降级。
+也可直接复制 [integrations/dsh-bundle/](integrations/dsh-bundle/) 这份待填路径的 bundle，把 `<MEMORY_ANYWHERE_DIR>` / `<DATA_DIR>` 替换成本机路径（含 `package.json`、`cordis.patch.yml`、多语言文案、说明与图标）。
+
+> **安全与避坑**：务必显式通过 `--root` 或环境变量 `MEMORY_ANYWHERE_ROOT` 把数据目录放在代码目录之外，工具参数刻意不暴露 `root` 以防提示注入改写目录；不要把数据目录放进 `~/.zcode/cli/memories`（两边均使用 `memory/` 子目录名会冲突）；在受限写入沙箱（如 DSH 默认 `workspace-write` 会话）中，写入请走 MCP `memory_step`，只读 CLI 命令（`--check` / `--view` / `--show` / 纯检索）会自动无锁只读降级。
 
 ### 方式 B：CLI 接入（适合所有带终端的客户端）
 
-把 [GLOBAL_PROMPT.md](GLOBAL_PROMPT.md) 中的 **5 行规则**追加到对应客户端的全局规则（`~/.claude/CLAUDE.md`、`$DSH_HOME/AGENTS.md` / `~/.dsh/AGENTS.md`、`~/.gemini/GEMINI.md`、`~/.qwenworkcn/awareness/main/AGENTS.md`、`~/.codebuddy/rules/`、Cursor User Rules 等），或直接安装 [skills/memory-anywhere/SKILL.md](skills/memory-anywhere/SKILL.md)（DeepSeek Harness 放入 `~/.dsh/skills/memory-anywhere/SKILL.md`；OpenCode 等兼容客户端放入 `~/.agents/skills/memory-anywhere/SKILL.md`）。
+把 [GLOBAL_PROMPT.md](GLOBAL_PROMPT.md) 中的 **5 条规则**追加到对应客户端的全局规则（`~/.claude/CLAUDE.md`、`$DSH_HOME/AGENTS.md` / `~/.dsh/AGENTS.md`、`~/.zcode/AGENTS.md`、`~/.gemini/GEMINI.md`、`~/.qwenworkcn/awareness/main/AGENTS.md`、`~/.codebuddy/rules/`、Cursor User Rules 等），或直接安装 [skills/memory-anywhere/SKILL.md](skills/memory-anywhere/SKILL.md)（DeepSeek Harness 放入 `~/.dsh/skills/memory-anywhere/SKILL.md`；OpenCode 等兼容客户端放入 `~/.agents/skills/memory-anywhere/SKILL.md`）。
 
 ---
 
@@ -211,10 +289,10 @@ claude mcp add --scope user memory-anywhere -- python -B "/abs/path/to/memory-an
 
 ## 适用边界
 
-- **最擅长**：跨项目、跨客户端复用的高密度工程经验（排错根因、工具链避坑、用户硬约束、路径与接口契约），**≤3,000–5,000 个指针节点**体验非常流畅。
+- **最擅长**：跨项目、跨客户端复用的高密度经验——**排错根因、用户喜好/习惯与硬约束、总结出的规律与决策经验、环境/配置变更、路径与接口契约**，**≤3,000–5,000 个指针节点**体验非常流畅。
 - **刻意不做**：零依赖不引入向量模型，因此**不做零字面重合的跨语种纯语义召回**（如仅搜「登录失效」召不回只写 `OAuth token expired` 的节点），建议查询时给 2–4 个具体角度词（如 `"OAuth token 登录失效"`）。
-- **与客户端原生记忆分工**：项目内临时进度留给客户端原生记忆，只把值得跨会话/跨工具复用的硬经验沉淀进 Memory Anywhere。
-- **ZCode 兼容说明（未实测）**：ZCode 理论上可通过标准 stdio MCP（`~/.zcode/cli/config.json`）或 CLI 接入，但此前测试时持续提示与 ZCode 原生记忆冲突、尚未完成端到端实测，且同时开启容易导致上下文中出现重复记忆。如确需尝试，请避免把 `--root` 放进 `~/.zcode/cli/memories`（两边共用 `memory/` 子目录名），并注意关闭或明确区分其原生记忆；欢迎跑通的用户提 Issue / PR 补充实测配置。
+- **只存经验，不记任务进度与流水账**：任务进度本身容易从代码仓库与文件状态识别，记忆树刻意**不记录任务进度和过程流水账**，只沉淀能跨会话/跨项目复用的硬经验与指针，长期保持高信噪比。
+- **长会话防漂移（无状态接力棒）**：采用零 Hook 设计，每次调用 `step` / `memory_step` 都会签发 3 段无状态接力棒（`-b` / `baton`）并在末尾附带自包含的 `下一步:` 引导；正常长对话静默递增不打扰（每 6 步附 1 行周期提醒），写入掉棒、令牌失效、隔夜超时或树刚整理过会自动注入精简规则校准（纯查询首次不带棒时静默签发 `s1`）。如习惯超长会话且所用客户端支持 Hook，也可按需自配轻量提醒 Hook。
 
 ---
 
@@ -224,8 +302,9 @@ claude mcp add --scope user memory-anywhere -- python -B "/abs/path/to/memory-an
 - `mcp_server.py` — 零依赖 stdio JSON-RPC 2.0 MCP 服务（`memory_step`、`memory_show`、`memory_view`）
 - `tree.py` — 核心记忆树引擎（三区检索、分词缓存、防链表化挂载、跨平台文件锁、`TREE.md` 渲染）
 - `tidy.py` — 维护工具套件（精确前缀过滤查重、挂错/过深链/宽枝/膨胀巡检、`move`/`group`/`merge`/`--apply`/`undo`）
-- `GLOBAL_PROMPT.md` / `RULES.md` / `skills/memory-anywhere/SKILL.md` — 5 行全局提示词、核心规则与技能文件
+- `GLOBAL_PROMPT.md` / `RULES.md` / `skills/memory-anywhere/SKILL.md` — 5 条规则全局提示词、核心规则与技能文件
 - `integrations/antigravity-plugin/` — 开箱即用的 Antigravity 插件模板（`plugin.json`、`mcp_config.json`、`rules/AGENTS.md`）
+- `integrations/dsh-bundle/` — 待填路径的 DeepSeek Harness（`dsh`）配置 bundle 模板（`cordis.patch.yml`、`package.json`、文案/说明）
 - `CHANGELOG.md` — 版本更新日志
 
 ## License

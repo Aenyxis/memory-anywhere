@@ -372,6 +372,22 @@ def top_branch(data, nid):
     return nid
 
 
+def resolve_merged(nodes, nid, root_id="root"):
+    """沿 merged_into 链条解析最终目标节点，防环；返回 (resolved_id, was_redirected)。"""
+    cur = (nid or "").strip().lower()
+    if not cur or cur == root_id or cur not in nodes:
+        return cur, False
+    seen = {cur}
+    orig = cur
+    while cur in nodes and nodes[cur].get("merged_into"):
+        nxt = str(nodes[cur].get("merged_into") or "").strip().lower()
+        if not nxt or nxt == root_id or nxt not in nodes or nxt in seen:
+            break
+        seen.add(nxt)
+        cur = nxt
+    return cur, (cur != orig)
+
+
 def path_str(data, nid):
     nodes = data.get("nodes", {})
     chain = list(reversed(ancestors(data, nid))) + [nid]
@@ -479,8 +495,8 @@ def tidy_hint(data, lang="auto"):
     if not why:
         return ""
     if lg == "zh":
-        return "🌿 [建议整理] %s → 找空档另开一个整理任务跑 `python tidy.py`（日常任务无需处理）" % "，".join(why)
-    return "🌿 [Tidy Suggested] %s -> run `python step.py --tidy` in a separate session (skip during normal work)" % ", ".join(why)
+        return "建议整理: %s（另开会话跑 python step.py --tidy，日常忽略）" % "，".join(why)
+    return "Tidy suggested: %s (run python step.py --tidy in a separate session; ignore during normal work)" % ", ".join(why)
 
 
 # ---------- 联想图 ----------
@@ -939,7 +955,7 @@ def _diffuse_assoc(data, candidates, core_ids, core_branches, ms_map, include_kw
     return ranked
 
 
-def search_compact(data, root, angles, n_core=2, n_extra=1):
+def search_compact(data, root, angles, n_core=3, n_extra=1):
     """精简三区检索(供 step.py 用): 返回 (results, weak_flag)
     results = [(tag, node, detail)], 最多 n_core 条核心 + n_extra 条跨枝联想/冷枝。"""
     nodes = data.get("nodes", {})
@@ -1261,10 +1277,14 @@ def _cmd_update_locked(a):
     data = load_tree(a.root)
     lg = resolve_lang(getattr(a, "lang", None), text="%s %s %s" % (a.title or "", a.summary or "", a.add_kw or ""), data=data)
     nodes = data["nodes"]
-    if a.id not in nodes or a.id == data["root"]:
+    root_id = data["root"]
+    target_id, redirected = resolve_merged(nodes, a.id, root_id)
+    if target_id not in nodes or target_id == root_id:
         print(tr(lg, "✗ 节点不存在或不可改: %s", "✗ Node not found or immutable: %s") % a.id)
         return 1
-    n = nodes[a.id]
+    if redirected:
+        print(tr(lg, "↳ `%s` 已并入 `%s`，自动更新至 `%s`", "↳ `%s` was merged into `%s`; updating `%s` instead") % (a.id, target_id, target_id))
+    n = nodes[target_id]
     if a.title:
         n["title"] = a.title.strip()
     if a.summary:
@@ -1293,7 +1313,7 @@ def _cmd_update_locked(a):
     if a.add_link:
         for lk in a.add_link:
             lk = lk.strip()
-            if lk in nodes and lk != a.id and lk not in n["links"]:
+            if lk in nodes and lk != target_id and lk not in n["links"]:
                 n["links"].append(lk)
     if a.expires is not None:
         n["expires_when"] = a.expires.strip()
@@ -1305,8 +1325,8 @@ def _cmd_update_locked(a):
     n["updated"] = today_str()
     n["last_round"] = int(data.get("round", 0))
     save_tree(data, a.root, rebuild_md=True)
-    log_event({"op": "update", "id": a.id, "status": n["status"]}, a.root)
-    print(tr(lg, "✓ 已更新 `%s`: %s [%s]", "✓ Updated `%s`: %s [%s]") % (a.id, n["title"], n["status"]))
+    log_event({"op": "update", "id": target_id, "status": n["status"]}, a.root)
+    print(tr(lg, "✓ 已更新 `%s`: %s [%s]", "✓ Updated `%s`: %s [%s]") % (target_id, n["title"], n["status"]))
     if len(n["keywords"]) > KW_SOFT_LIMIT:
         print(tr(lg,
                  "⚠ 关键词偏多(%d个 > %d): 建议用 `--set-kw` 精简为 4~8 个核心词，避免泛匹配污染检索",
@@ -1343,7 +1363,10 @@ def cmd_show(a):
     asc = sorted((n.get("assoc") or {}).items(), key=lambda kv: -float(kv[1]))
     print(tr(lg, "联想(assoc): %s", "Assoc: %s") % (", ".join("%s(%.2f)" % (k, float(v)) for k, v in asc[:8]) or "-"))
     if n.get("merged_into"):
-        print(tr(lg, "已合并入: %s", "Merged into: %s") % n["merged_into"])
+        dst, _ = resolve_merged(nodes, n["id"], data.get("root", "root"))
+        dst_title = (nodes.get(dst) or {}).get("title", "")
+        print(tr(lg, "已合并入: %s (%s) → 请优先查看或更新 `%s`",
+                 "Merged into: %s (%s) -> prefer viewing or updating `%s`") % (dst, dst_title[:24], dst))
     if n.get("expires_when"):
         print(tr(lg, "失效条件: %s", "Expires when: %s") % n["expires_when"])
     kids = cmap.get(a.id, [])

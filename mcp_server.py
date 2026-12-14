@@ -26,12 +26,8 @@ if SCRIPT_DIR not in sys.path:
 import step as S
 import tree as T
 
-SERVER_INFO = {"name": "memory-anywhere", "version": "1.0.0"}
+SERVER_INFO = {"name": "memory-anywhere", "version": "1.1.0"}
 DEFAULT_PROTOCOL = "2024-11-05"
-_CLI_NEXT_ZH = "[下一步] 切题/下阶段: `python step.py"
-_CLI_NEXT_EN = "[Next] Switch/next stage: `python step.py"
-_MCP_NEXT_ZH = '[下一步] 切题/下阶段: 调用 memory_step(query="新话题", note="标题：结论", refs=["路径"], used="旧id") | 结束仅结算: 省略 query'
-_MCP_NEXT_EN = '[Next] Switch/next stage: call memory_step(query="next topic", note="Title: takeaway", refs=["path"], used="used_id") | Commit only: omit query'
 
 
 def build_tools(lang="auto"):
@@ -41,21 +37,15 @@ def build_tools(lang="auto"):
             "name": "memory_step",
             "description": T.tr(
                 lg,
-                "Memory Anywhere 跨客户端轻量指针记忆树核心步进器（先结算上一步，再检索下一步，一步完成）。"
-                "开场/切题只传 query 检索（返回 2 核心 + 1 跨枝联想/冷枝）；"
-                "切题/收尾传 note/used/refs 结算（只存跨会话复用的排错根因、用户硬约束、路径契约；"
-                "note 以 'n-xxxx 补充：...' 或 'n-xxxx +...' 开头为追加，'n-xxxx 新结论' 为替换；省略 query 即仅结算）。",
-                "Memory Anywhere cross-client pointer memory stepper (commits prior step and recalls next topic in one call). "
-                "Start/switch topic with query only (returns <=2 core + 1 cross-branch/cold hit); "
-                "pass note/used/refs to commit reusable root causes, user hard constraints, or path/interface contracts "
-                "(prefix note with 'n-xxxx +...' to append, 'n-xxxx new takeaway' to replace; omit query to commit only).",
+                "跨客户端指针记忆步进器（一步完成存档与检索）。开场/切题传 query；得出跨项目可复用结论（非进度/流水账）传 note/refs/used 存档（n-xxxx +... 追加，n-xxxx 新结论替换）；后续原样带回 baton。",
+                "Cross-client pointer memory stepper (commit and recall in one call). Pass query to start/switch topics; pass note/refs/used for reusable takeaways (no progress/logs; 'n-xxxx +...' appends, 'n-xxxx new' replaces); pass back baton verbatim.",
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": T.tr(lg, "检索关键词，逗号或空格分隔（如 'Godot,报错,打包'）；省略表示仅结算收尾",
+                        "description": T.tr(lg, "检索关键词，逗号或空格分隔（如 'Godot,报错,打包'）；省略表示仅写入",
                                             "Recall keywords, comma or space separated (e.g. 'docker build cache'); omit to commit only"),
                     },
                     "note": {
@@ -78,6 +68,11 @@ def build_tools(lang="auto"):
                         "type": "string",
                         "description": T.tr(lg, "可选：手动指定挂载父节点 ID（配合 note；更新旧节点时即挪位），不传则自动挂载",
                                             "Optional explicit parent node ID (with note; reparents when updating)"),
+                    },
+                    "baton": {
+                        "type": "string",
+                        "description": T.tr(lg, "可选：原样传回上次返回的 baton（如 's1.1k9f.a4c2'）；新窗口首次检索省略",
+                                            "Optional: pass back the exact baton from the previous reply (e.g. 's1.1k9f.a4c2'); omit on fresh start"),
                     },
                 },
             },
@@ -189,6 +184,8 @@ def _call_tool(name, args, default_root, lang="auto", session=None):
                     parent=str(args.get("parent") or ""),
                     lang=lang,
                     fallback_lang=fb,
+                    baton=str(args.get("baton") or ""),
+                    style="mcp",
                 )
             elif name == "memory_show":
                 nid = str(args.get("id") or "").strip()
@@ -212,16 +209,6 @@ def _call_tool(name, args, default_root, lang="auto", session=None):
         return T.tr(lg_err, "执行失败: %s", "Execution failed: %s") % e, True
 
     out = buf.getvalue().strip()
-    if name == "memory_step" and (_CLI_NEXT_ZH in out or _CLI_NEXT_EN in out):
-        lines = []
-        for ln in out.splitlines():
-            if ln.startswith(_CLI_NEXT_ZH):
-                lines.append(_MCP_NEXT_ZH)
-            elif ln.startswith(_CLI_NEXT_EN):
-                lines.append(_MCP_NEXT_EN)
-            else:
-                lines.append(ln)
-        out = "\n".join(lines)
     return out or T.tr(lg_err, "(无输出)", "(no output)"), (rc != 0)
 
 
@@ -346,7 +333,8 @@ def self_check():
 
         r = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
         chk(r["result"]["protocolVersion"] == "2025-03-26", "initialize protocol mismatch")
-        chk(r["result"]["serverInfo"]["name"] == "memory-anywhere", "serverInfo mismatch")
+        chk(r["result"]["serverInfo"]["name"] == "memory-anywhere"
+            and r["result"]["serverInfo"]["version"] == SERVER_INFO["version"], "serverInfo mismatch")
 
         rpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
@@ -379,7 +367,7 @@ def self_check():
         })
         txt = r["result"]["content"][0]["text"]
         chk(not r["result"]["isError"], "memory_step add failed: %s" % txt)
-        chk("新增 `n-0001`" in txt and "memory_step(" in txt, "unexpected step output: %s" % txt)
+        chk("已存 n-0001" in txt and "memory_step(" in txt and 'parent="<id>"' in txt, "unexpected step output: %s" % txt)
         chk(not os.path.exists(evil_dir), "injected root parameter must be ignored")
 
         # memory_step 追加更新 + used 加分
@@ -391,7 +379,30 @@ def self_check():
             },
         })
         txt = r["result"]["content"][0]["text"]
-        chk(not r["result"]["isError"] and "更新 `n-0001`" in txt, "append update failed: %s" % txt)
+        chk(not r["result"]["isError"] and "已更新 n-0001" in txt and "下一步:" in txt and "memory_step(" in txt
+            and "校准:" in txt and 'baton="s1.' in txt and "换新窗口" not in txt,
+            "append update failed: %s" % txt)
+        # 仅传 refs 不传 note 时应使用 MCP 参数名提示
+        r_ref = rpc({"jsonrpc": "2.0", "id": 501, "method": "tools/call",
+                     "params": {"name": "memory_step", "arguments": {"refs": ["a.py"]}}})
+        chk(not r_ref["result"]["isError"] and "忽略 refs" in r_ref["result"]["content"][0]["text"],
+            "mcp refs warning style failed: %s" % r_ref["result"]["content"][0]["text"])
+        import re as _re
+        m_bat = _re.search(r'baton="(s1\.[^"]+)"', txt)
+        chk(bool(m_bat), "missing baton in mcp output: %s" % txt)
+        b_mcp = m_bat.group(1)
+
+        # memory_step 带合法 baton 正常递增为 s2（无规则校准）
+        r = rpc({
+            "jsonrpc": "2.0", "id": 50, "method": "tools/call",
+            "params": {
+                "name": "memory_step",
+                "arguments": {"query": "stdio", "baton": b_mcp},
+            },
+        })
+        txt_b2 = r["result"]["content"][0]["text"]
+        chk(not r["result"]["isError"] and "校准:" not in txt_b2 and 'baton="s2.' in txt_b2,
+            "valid baton relay failed: %s" % txt_b2)
 
         # memory_step parent 指定挂载点
         r = rpc({
@@ -402,7 +413,7 @@ def self_check():
             },
         })
         txt = r["result"]["content"][0]["text"]
-        chk(not r["result"]["isError"] and "新增 `n-0002`" in txt and "父:n-0001" in txt, "parent add failed: %s" % txt)
+        chk(not r["result"]["isError"] and "已存 n-0002" in txt and "父:n-0001" in txt, "parent add failed: %s" % txt)
 
         # memory_show 验证追加与 refs
         r = rpc({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "memory_show", "arguments": {"id": "n-0001"}}})
@@ -421,7 +432,7 @@ def self_check():
             "params": {"name": "memory_step", "arguments": {"query": "docker cache", "note": "Docker build: prune stale layers"}},
         })
         txt_en = r["result"]["content"][0]["text"]
-        chk(not r["result"]["isError"] and "[Commit #" in txt_en and "[Recall]" in txt_en and "[Next]" in txt_en and "memory_step(" in txt_en, "auto en failed: %s" % txt_en)
+        chk(not r["result"]["isError"] and "Saved n-" in txt_en and "Recall:" in txt_en and "Next:" in txt_en and "memory_step(" in txt_en, "auto en failed: %s" % txt_en)
         r = rpc({"jsonrpc": "2.0", "id": 82, "method": "tools/call", "params": {"name": "memory_view", "arguments": {"mode": "check"}}})
         chk(not r["result"]["isError"] and "Status: GREEN" in r["result"]["content"][0]["text"], "session en follow failed")
 
@@ -448,7 +459,7 @@ def self_check():
         proc2.stdin.flush()
         proc2.stdin.close()
         raw_out = proc2.stdout.read().decode("utf-8")
-        chk(raw_out.startswith("Content-Length:") and '"result":{}' in raw_out and "cross-client pointer memory stepper" in raw_out,
+        chk(raw_out.startswith("Content-Length:") and '"result":{}' in raw_out and "Cross-client pointer memory stepper" in raw_out,
             "LSP framing / --lang en failed: %s" % raw_out)
         chk(proc2.wait(timeout=5) == 0, "proc2 exit != 0")
 

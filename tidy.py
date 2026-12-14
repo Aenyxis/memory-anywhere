@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """tidy.py —— Memory Anywhere 记忆树「整理任务」专用工具（不在日常任务里跑）。
 
-何时跑: `step.py` / `--view` 出现「🌿 建议整理」时, 找空档另开一个会话(或夜间定时)。
+何时跑: `step.py` / `--view` 出现「建议整理:」时, 找空档另开一个会话(或夜间定时)。
 原则: 树位置只按「主题」整理, 不按热度搬家; 每次落盘前自动备份, 可 `undo` 整体回滚。
 
 用法:
@@ -67,18 +67,29 @@ def backup(root):
     return dst
 
 
+def bump_tidy_ver(data):
+    data["tidy_ver"] = int(data.get("tidy_ver", 0)) + 1
+
+
 def cmd_undo(root, lang="auto"):
     olds = sorted(glob.glob(os.path.join(backup_dir(root), "tree-*.json")))
     if not olds:
         lg = T.resolve_lang(lang)
         print(T.tr(lg, "✗ 没有可回滚的备份", "✗ No backup available to undo"))
         return 1
+    prev_ver = 0
+    if os.path.isfile(T.paths(root)["tree"]):
+        try:
+            prev_ver = int(T.load_tree(root, readonly=True).get("tidy_ver", 0))
+        except Exception:
+            prev_ver = 0
     last = olds[-1]
     shutil.copy2(last, T.paths(root)["tree"])
     os.remove(last)
     data = T.load_tree(root)
+    data["tidy_ver"] = max(prev_ver, int(data.get("tidy_ver", 0))) + 1
     lg = T.resolve_lang(lang, data=data)
-    T.render_markdown(data, root=root)
+    T.save_tree(data, root=root)
     T.log_event({"op": "tidy_undo", "from": os.path.basename(last)}, root=root)
     print(T.tr(lg, "✓ 已回滚到 %s", "✓ Restored backup %s") % os.path.basename(last))
     return 0
@@ -403,6 +414,7 @@ def apply_safe(data, rep):
     data["tidy_next_id"] = int(data.get("next_id", 1))
     data["tidy_round"] = int(data.get("round", 0))
     data["tidy_date"] = T.today_str()
+    bump_tidy_ver(data)
     return len(rep["archive"]), pruned // 2
 
 
@@ -476,12 +488,15 @@ def self_check():
         chk(kids[6] not in (data["nodes"][kids[5]].get("assoc") or {}), "弱联想修剪")
         chk(abs(data["nodes"][wrong]["assoc"][kids[0]] - 1.4) < 1e-6, "联想衰减")
         chk(n_arch > 0, "沉寂叶子归档")
+        ver_before_undo = int(data.get("tidy_ver", 0))
+        chk(ver_before_undo >= 1, "apply_safe 递增 tidy_ver")
         T.save_tree(data, root=tmp)
         # undo 回到 group 之前
         with contextlib.redirect_stdout(io.StringIO()):
             cmd_undo(tmp)
         d2 = T.load_tree(tmp)
         chk(mid not in d2["nodes"] and d2["nodes"][kids[0]]["parent"] == br_a, "undo 回滚")
+        chk(int(d2.get("tidy_ver", 0)) == ver_before_undo + 1, "undo 递增 tidy_ver")
 
         print("[tidy.py self-check]", "OK" if ok else "FAIL: " + ", ".join(fails))
         return 0 if ok else 1
@@ -529,6 +544,7 @@ def main(argv=None):
                     backup(root)
                     ok, msg = move_subtree(data, a.id, a.to, lang=lg)
                     if ok:
+                        bump_tidy_ver(data)
                         T.save_tree(data, root=root)
                         T.log_event({"op": "tidy_move", "id": a.id, "to": a.to}, root=root)
                     print(("✓ " if ok else "✗ ") + msg)
@@ -548,6 +564,7 @@ def main(argv=None):
                     for x in ids:
                         ok, msg = move_subtree(data, x, mid, lang=lg)
                         msgs.append(("  ✓ " if ok else "  ✗ ") + msg)
+                    bump_tidy_ver(data)
                     T.save_tree(data, root=root)
                     T.log_event({"op": "tidy_group", "id": mid, "parent": a.parent, "members": ids}, root=root)
                     print(T.tr(lg, "✓ 新建中间节点 `%s` %s，归拢 %d 个:", "✓ Created group node `%s` %s, moved %d:") % (mid, a.title, len(ids)))
@@ -557,6 +574,7 @@ def main(argv=None):
                     backup(root)
                     ok, msg = merge_nodes(data, a.keep, a.drop, lang=lg)
                     if ok:
+                        bump_tidy_ver(data)
                         T.save_tree(data, root=root)
                         T.log_event({"op": "tidy_merge", "keep": a.keep, "drop": a.drop}, root=root)
                     print(("✓ " if ok else "✗ ") + msg)

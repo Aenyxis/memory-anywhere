@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Memory Anywhere tree",
+    "description": "Connects the local Memory Anywhere pointer memory tree over stdio, adding memory_step, memory_show, and memory_view tools so every session shares the same cross-client lessons.",
+    "detail": "docs/DETAIL.md"
+  }
+}

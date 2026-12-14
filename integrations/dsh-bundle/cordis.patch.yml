@@ -1,0 +1,14 @@
+- insert:
+    - id: mcp-memory-anywhere
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: memory-anywhere
+        transport: stdio
+        command: python
+        args:
+          - '-B'
+          - '/abs/path/to/memory-anywhere/mcp_server.py'
+          - '--root'
+          - '/abs/path/to/.memory-anywhere'
+        startupTimeoutMs: 20000
+        failOnStartupError: true

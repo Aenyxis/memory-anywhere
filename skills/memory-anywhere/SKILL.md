@@ -15,18 +15,18 @@ description: >-
 ## Daily Usage
 
 ```bash
-# 1. Start / switch topic (recall only: <=2 core + 1 cross-branch/cold)
+# 1. Start / switch topic (recall only: <=3 core + 1 cross-branch/cold)
 python "<MEMORY_ANYWHERE_DIR>/step.py" "topic risk_keyword"
 
-# 2. Next stage (commit previous + recall next in 1 atomic step)
-python "<MEMORY_ANYWHERE_DIR>/step.py" "next topic" -n "Title: 1-2 sentence takeaway" -r "/abs/path/or/work/file.md" -u "old_id"
+# 2. Next stage (commit previous + recall next in 1 atomic step; pass back -b baton)
+python "<MEMORY_ANYWHERE_DIR>/step.py" "next topic" -b "<baton>" -n "Title: 1-2 sentence takeaway" -r "/abs/path/or/work/file.md" -u "old_id"
 
 # 3. Update an existing node (prefix with n-xxxx; use "+..." or "补充：..." to append, otherwise replace)
-python "<MEMORY_ANYWHERE_DIR>/step.py" "next topic" -n "n-0004 +also re-run --import after adding autoload"
+python "<MEMORY_ANYWHERE_DIR>/step.py" "next topic" -b "<baton>" -n "n-0004 +also re-run --import after adding autoload"
 
-# 4. Wrap up only (omit query; omit -n if nothing new; optional [kw1,kw2] at end of -n)
-python "<MEMORY_ANYWHERE_DIR>/step.py" -n "Title: takeaway [kw1,kw2]" -r "/path/to/file" -u "old_id"
-python "<MEMORY_ANYWHERE_DIR>/step.py" -u "old_id"
+# 4. Milestone checkpoint only (omit query = checkpoint only; optional [kw1,kw2] at end of -n)
+python "<MEMORY_ANYWHERE_DIR>/step.py" -b "<baton>" -n "Title: takeaway [kw1,kw2]" -r "/path/to/file" -u "old_id"
+python "<MEMORY_ANYWHERE_DIR>/step.py" -b "<baton>" -u "old_id"
 
 # 5. Specify or fix parent node anytime
 python "<MEMORY_ANYWHERE_DIR>/step.py" -n "n-0012" -p n-0047
@@ -42,7 +42,8 @@ python "<MEMORY_ANYWHERE_DIR>/step.py" --tidy [--apply | undo]
 
 ## Boundaries
 
-- Store only **cross-client / cross-project reusable** takeaways: (1) root causes & pitfalls, (2) user hard constraints, (3) reusable environment paths / commands / interface contracts. Leave project-local progress to native client memory.
+- Store **cross-client / cross-project reusable** takeaways **immediately in the turn they emerge**: (1) root causes & pitfalls, (2) user preferences/habits & hard constraints, (3) recurring patterns, design trade-offs & decisions, (4) environment/config changes, and (5) reusable paths, commands & interface contracts. Never record task progress, raw logs, or chitchat.
+- Pass back the stateless `baton` (`-b` / `baton`) verbatim on subsequent calls; omit on a fresh window's first recall.
 - Keep summaries concise (1–2 sentences). Appending past 300 chars automatically moves the old summary to `work/notes/<id>.md` and links it as a `ref`.
 - Skip on follow-ups in the same topic and casual chat; do not append memory banners to user replies.
-- Run `step.py --tidy` in a separate session only when `🌿 [Tidy Suggested]` / `🌿 [建议整理]` appears.
+- Run `step.py --tidy` in a separate session only when `Tidy suggested` / `建议整理` appears.

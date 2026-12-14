@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Memory Anywhere 记忆树",
+    "description": "通过 stdio 接入本机 Memory Anywhere 指针记忆树，新增 memory_step、memory_show、memory_view 三个工具，让所有会话共用同一份跨客户端经验。",
+    "detail": "docs/DETAIL.md"
+  }
+}
