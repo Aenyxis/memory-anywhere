@@ -205,7 +205,8 @@ def _read_tree_file(p):
 
 def _with_root_uid(data, root_path):
     if not data.get("root_uid"):
-        data["root_uid"] = "legacy-" + hashlib.sha256(root_path.encode("utf-8")).hexdigest()[:16]
+        norm = os.path.normcase(os.path.abspath(root_path))
+        data["root_uid"] = "legacy-" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
     return data
 
 
@@ -936,13 +937,15 @@ def _count_angle(text, ang):
 
 
 def _kw_match(ang, k):
-    """关键词匹配: 完全相等最强; 子串仅在较短一方足够「有信息量」时成立(防 AI ⊂ AI味 误伤)。"""
+    """关键词匹配: 完全相等最强; 子串仅在较短一方足够「有信息量」且英文满足词边界时成立(防 AI ⊂ AI味 / build ⊂ rebuild 误伤)。"""
     if ang == k:
         return 3.5
     short, long_ = (ang, k) if len(ang) <= len(k) else (k, ang)
     if short and short in long_:
         cjk = len(_RE_CJK.findall(short))
-        if cjk >= 2 or (cjk == 0 and len(short) >= 4):
+        if cjk >= 2:
+            return 2.0
+        if cjk == 0 and len(short) >= 4 and _has_angle(long_, short):
             return 2.0
     return 0.0
 
@@ -1699,10 +1702,10 @@ def self_check():
         # 子串误伤: 'AI味' 不应把只有关键词 AI 的节点拉进核心区
         out = q("AI味")
         chk("[1. 核心主枝 (0)]" in out, "子串误伤修复")
-        # 短英文角度按词边界匹配: AI 不命中 Email，build 不命中 Rebuild
+        # 短英文角度按词边界匹配: AI 不命中 Email，build 不命中 Rebuild（含关键词字段）
         d_fp = load_tree(tmp)
         d_fp["nodes"]["n-0099"] = dict(d_fp["nodes"]["root"], id="n-0099", parent="root",
-                                       title="Email pipeline", keywords=["email", "smtp"],
+                                       title="Email pipeline", keywords=["email", "rebuild"],
                                        summary="Rebuild email pipeline", pin=False)
         res_fp, _ = search_compact(d_fp, tmp, ["ai"])
         chk(all(n["id"] != "n-0099" for _, n, _ in res_fp), "短英文查询不误伤Email")

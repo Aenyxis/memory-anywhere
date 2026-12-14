@@ -47,7 +47,7 @@ def _node(data, nid, title, kws, summary, parent="root", assoc=None):
 def make_fixture():
     data = T.make_empty_tree()
     data["round"] = 10
-    data["next_id"] = 9
+    data["next_id"] = 12
     _node(data, "n-0001", "Docker build cache", ["docker", "build", "cache"],
           "Prune stale layers before rebuilding images")
     _node(data, "n-0002", "Godot headless import", ["godot", "headless", "import"],
@@ -64,6 +64,12 @@ def make_fixture():
           "Autoloads are built before scenes", parent="n-0002")
     _node(data, "n-0008", "MCP instructions", ["mcp", "instructions", "protocol"],
           "Server instructions carry the compact memory policy", parent="n-0005")
+    _node(data, "n-0009", "Email rebuild pipeline", ["email", "rebuild", "smtp"],
+          "Rebuild email queue after SMTP failover")
+    _node(data, "n-0010", "游戏AI行为树拆分", ["AI", "行为树", "决策"],
+          "复杂Boss按阶段拆分AI行为树避免状态爆炸")
+    _node(data, "n-0011", "车规CAN故障保持", ["CAN", "故障", "500ms"],
+          "故障信号保持下限500ms防抖动误报")
     T.add_assoc(data["nodes"], "n-0001", "n-0006", 1.0)
     T.add_assoc(data["nodes"], "n-0002", "n-0007", 1.0)
     T.add_assoc(data["nodes"], "n-0005", "n-0008", 1.0)
@@ -77,6 +83,13 @@ CASES = [
     ("oauth expiry", "n-0004"),
     ("mcp discover", "n-0005"),
     ("docker layer prune", "n-0006"),
+    ("AI 行为树", "n-0010"),
+    ("CAN 500ms", "n-0011"),
+]
+
+NEGATIVE_CASES = [
+    ("ai", "n-0009"),
+    ("build", "n-0009"),
 ]
 
 
@@ -106,13 +119,18 @@ def main(argv=None):
             chars += sum(len(n.get("title") or "") + len(n.get("summary") or "")
                          + len(",".join(n.get("refs") or [])) for _, n, _ in results)
     elapsed = time.perf_counter() - t0
+    neg_fp = 0
+    for q, forbidden in NEGATIVE_CASES:
+        results, _weak = T.search_compact(data, root, T.parse_query(q), n_core=3, n_extra=1)
+        if any(n["id"] == forbidden for _, n, _ in results):
+            neg_fp += 1
     n = len(CASES) * max(1, a.loops)
     core_rate = core_hits / float(n)
     recall_rate = recall_hits / float(n)
     avg_chars = chars / float(n)
     avg_mrr = mrr / float(n)
-    print("[bench] cases=%d loops=%d core_hit=%.1f%% recall=%.1f%% mrr=%.3f avg_chars=%.1f avg_ms=%.2f" % (
-        len(CASES), a.loops, core_rate * 100, recall_rate * 100, avg_mrr, avg_chars,
+    print("[bench] cases=%d neg=%d loops=%d core_hit=%.1f%% recall=%.1f%% mrr=%.3f neg_fp=%d avg_chars=%.1f avg_ms=%.2f" % (
+        len(CASES), len(NEGATIVE_CASES), a.loops, core_rate * 100, recall_rate * 100, avg_mrr, neg_fp, avg_chars,
         elapsed * 1000.0 / float(n)))
     if a.check:
         bad = []
@@ -120,6 +138,8 @@ def main(argv=None):
             bad.append("core_hit<100%")
         if recall_rate < 1.0:
             bad.append("recall<100%")
+        if neg_fp > 0:
+            bad.append("neg_fp=%d" % neg_fp)
         if avg_chars > 1500:
             bad.append("avg_chars>1500")
         if bad:

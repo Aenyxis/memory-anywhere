@@ -2,6 +2,14 @@
 
 All notable changes to **Memory Anywhere** are documented in this file.
 
+## v1.2.1 (2026-12-14) — Decay Cap, No-Op Append Fix & Benchmark Coverage
+
+### Refinements
+- **Decay cap safety**: lowered `MAX_DECAY_STEPS` from `30` to `6` in `step.py` so multi-day idle gaps no longer wipe non-pinned heat scores (`SCORE_CAP=30`) to zero in a single commit.
+- **True no-op empty append & archive revision**: `step.py` now validates empty append markers (`+`, `补充：`) and cycle-creating reparents before recording a revision or boosting node heat/use counts; `step.py --archive` now records a pre-archive revision snapshot to match `tree.py update --status archived`.
+- **Matching & Windows UID consistency**: `_kw_match` enforces ASCII word boundaries on ≥4-char keyword substring matches (`build` no longer matches `rebuild` while keeping `build-cache`); `_with_root_uid` normalizes Windows path casing before hashing legacy roots.
+- **Benchmark coverage**: added Chinese/mixed-language recall cases and negative false-positive gates (`ai`/`build` vs `Email rebuild pipeline`) to `bench/run_bench.py`.
+
 ## v1.2.0 (2026-12-14) — Correctness Hardening, Time Validity & Diagnostics
 
 ### Correctness fixes

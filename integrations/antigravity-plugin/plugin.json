@@ -1,7 +1,7 @@
 {
   "name": "memory-anywhere",
   "displayName": "Memory Anywhere",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Zero-dependency, pointer-first cross-client memory tree: single-command stepper, stateless relay baton, and stdio MCP server.",
   "license": "MIT",
   "author": {

@@ -42,7 +42,7 @@ DECAY_STEP = 1
 PIN_FLOOR = 3
 CO_USE_MAX = 10
 DECAY_COOLDOWN_HOURS = 6  # 每满 6h 记一次全局 -1 衰减；跨自然日至少记一次
-MAX_DECAY_STEPS = 30      # 单次提交最多补跑的衰减步数，防止长期闲置后一次性清零
+MAX_DECAY_STEPS = 6       # 单次提交最多补跑的衰减步数，防止长期闲置后一次性把热分清零
 BATON_EPOCH = 1704067200  # 2024-01-01T00:00:00Z, 用于压缩分钟级 36 进制时间戳
 BATON_IDLE_MINS = 60      # 静默超时阈值（分钟）: 超时或跨自然日触发轻量刷新并重置 s1
 BATON_REMIND_EVERY = 6    # 长对话周期性轻量校准间隔（每 6 步提醒一次边界，不催换窗）
@@ -360,75 +360,81 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
 
     if mode == "update" and target_id in nodes and target_id != root_id:
         n = nodes[target_id]
-        if summary or explicit_kws or clean_refs or parent or vu_provided:
+        m_app = _APPEND_RE.match(summary) if summary else None
+        append_extra = m_app.group(1).strip() if m_app else ""
+        if m_app and not append_extra:
+            warns.append(T.tr(
+                lg,
+                "⚠ 忽略空追加标记（摘要保持不变）",
+                "⚠ Ignored empty append marker (summary unchanged)",
+            ))
+            summary = ""
+            m_app = None
+        parent_move = bool(parent and parent != n.get("parent"))
+        parent_cycle = parent_move and (parent == target_id or target_id in T.ancestors(data, parent))
+        if parent_cycle:
+            if is_mcp:
+                warns.append(T.tr(lg, "⚠ 忽略 parent=%s（会成环）", "⚠ Ignored parent=%s (would create cycle)") % parent)
+            else:
+                warns.append(T.tr(lg, "⚠ 忽略 -p %s（会成环）", "⚠ Ignored -p %s (would create cycle)") % parent)
+            parent_move = False
+        will_change_summary = bool(summary and (not m_app or not n.get("summary") or append_extra not in n["summary"]))
+        will_change = bool(will_change_summary or explicit_kws or clean_refs or parent_move or vu_provided)
+        if will_change:
             T.record_revision(root, target_id, T.node_snapshot(n), "step_update")
-        if summary:
-            m_app = _APPEND_RE.match(summary)
-            if m_app:
-                extra = m_app.group(1).strip()
-                if not extra:
-                    warns.append(T.tr(
-                        lg,
-                        "⚠ 忽略空追加标记（摘要保持不变）",
-                        "⚠ Ignored empty append marker (summary unchanged)",
-                    ))
-                elif not n.get("summary"):
-                    n["summary"] = extra
-                elif extra not in n["summary"]:
-                    sep = "；" if lg == "zh" else "; "
-                    merged = n["summary"].rstrip("；;。.") + sep + extra
-                    if len(merged) > T.SUMMARY_HARD_LIMIT:
-                        rel = _spill_summary(root, target_id, n, n["summary"])
-                        n["summary"] = extra
-                        if is_mcp:
-                            warns.append(T.tr(
-                                lg,
-                                "⚠ 追加后超 %d 字: 旧摘要已移入 %s，现摘要=本次补充；建议用 note=\"%s 综合结论\" 重写",
-                                "⚠ Append exceeded %d chars: prior summary moved to %s, summary=new note; consider rewriting via note=\"%s consolidated takeaway\"",
-                            ) % (T.SUMMARY_HARD_LIMIT, rel, target_id))
+            if summary:
+                if m_app:
+                    if not n.get("summary"):
+                        n["summary"] = append_extra
+                    elif append_extra not in n["summary"]:
+                        sep = "；" if lg == "zh" else "; "
+                        merged = n["summary"].rstrip("；;。.") + sep + append_extra
+                        if len(merged) > T.SUMMARY_HARD_LIMIT:
+                            rel = _spill_summary(root, target_id, n, n["summary"])
+                            n["summary"] = append_extra
+                            if is_mcp:
+                                warns.append(T.tr(
+                                    lg,
+                                    "⚠ 追加后超 %d 字: 旧摘要已移入 %s，现摘要=本次补充；建议用 note=\"%s 综合结论\" 重写",
+                                    "⚠ Append exceeded %d chars: prior summary moved to %s, summary=new note; consider rewriting via note=\"%s consolidated takeaway\"",
+                                ) % (T.SUMMARY_HARD_LIMIT, rel, target_id))
+                            else:
+                                warns.append(T.tr(
+                                    lg,
+                                    "⚠ 追加后超 %d 字: 旧摘要已移入 %s，现摘要=本次补充；建议 -n \"%s 综合结论\" 重写",
+                                    "⚠ Append exceeded %d chars: prior summary moved to %s, summary=new note; consider rewriting with -n \"%s consolidated takeaway\"",
+                                ) % (T.SUMMARY_HARD_LIMIT, rel, target_id))
                         else:
-                            warns.append(T.tr(
-                                lg,
-                                "⚠ 追加后超 %d 字: 旧摘要已移入 %s，现摘要=本次补充；建议 -n \"%s 综合结论\" 重写",
-                                "⚠ Append exceeded %d chars: prior summary moved to %s, summary=new note; consider rewriting with -n \"%s consolidated takeaway\"",
-                            ) % (T.SUMMARY_HARD_LIMIT, rel, target_id))
-                    else:
-                        n["summary"] = merged
-            else:
-                n["summary"] = summary
-        if explicit_kws:
-            old_kws = [k for k in n["keywords"] if k not in explicit_kws]
-            n["keywords"] = (explicit_kws + old_kws)[: T.KW_SOFT_LIMIT]
-        for r in clean_refs:
-            if r not in n["refs"]:
-                n["refs"].append(r)
-        if vu_provided:
-            n["valid_until"] = vu_new
-        n["updated"] = T.today_str()
-        touched_id = target_id
-        action_msg = T.tr(lg, "已更新 %s", "Updated %s") % target_id
-        if parent and parent != n.get("parent"):
-            if parent == target_id or target_id in T.ancestors(data, parent):
-                if is_mcp:
-                    warns.append(T.tr(lg, "⚠ 忽略 parent=%s（会成环）", "⚠ Ignored parent=%s (would create cycle)") % parent)
+                            n["summary"] = merged
                 else:
-                    warns.append(T.tr(lg, "⚠ 忽略 -p %s（会成环）", "⚠ Ignored -p %s (would create cycle)") % parent)
-            else:
+                    n["summary"] = summary
+            if explicit_kws:
+                old_kws = [k for k in n["keywords"] if k not in explicit_kws]
+                n["keywords"] = (explicit_kws + old_kws)[: T.KW_SOFT_LIMIT]
+            for r in clean_refs:
+                if r not in n["refs"]:
+                    n["refs"].append(r)
+            if vu_provided:
+                n["valid_until"] = vu_new
+            n["updated"] = T.today_str()
+            touched_id = target_id
+            action_msg = T.tr(lg, "已更新 %s", "Updated %s") % target_id
+            if parent_move:
                 n["parent"] = parent
                 action_msg += T.tr(lg, " 挪到 %s", " moved to %s") % _node_label(data, parent)
-        if len(n.get("summary", "")) > T.SUMMARY_SOFT_LIMIT:
-            if is_mcp:
-                warns.append(T.tr(
-                    lg,
-                    "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 refs 指向",
-                    "⚠ Summary long (%d chars > %d); store full text in a file and link via refs",
-                ) % (len(n["summary"]), T.SUMMARY_SOFT_LIMIT))
-            else:
-                warns.append(T.tr(
-                    lg,
-                    "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 -r 指向",
-                    "⚠ Summary long (%d chars > %d); store full text in a file and link via -r",
-                ) % (len(n["summary"]), T.SUMMARY_SOFT_LIMIT))
+            if len(n.get("summary", "")) > T.SUMMARY_SOFT_LIMIT:
+                if is_mcp:
+                    warns.append(T.tr(
+                        lg,
+                        "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 refs 指向",
+                        "⚠ Summary long (%d chars > %d); store full text in a file and link via refs",
+                    ) % (len(n["summary"]), T.SUMMARY_SOFT_LIMIT))
+                else:
+                    warns.append(T.tr(
+                        lg,
+                        "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 -r 指向",
+                        "⚠ Summary long (%d chars > %d); store full text in a file and link via -r",
+                    ) % (len(n["summary"]), T.SUMMARY_SOFT_LIMIT))
     elif mode in ("add", "update"):
         # 若 update 指向了不存在的 id，宽容降级为新增，不丢内容
         if mode == "update":
@@ -926,6 +932,7 @@ def run_archive(root, nid, lang="auto"):
                 print(T.tr(lg, "✗ 节点不存在或为根: %s", "✗ Node not found or is root: %s") % nid)
                 return 1
             n = nodes[nid]
+            T.record_revision(root, nid, T.node_snapshot(n), "archive")
             kids, new_parent = T.promote_children(data, nid)
             n["status"] = "archived"
             n["updated"] = T.today_str()
@@ -1046,13 +1053,19 @@ def self_check():
         s_app = T.load_tree(tmp)["nodes"]["n-0001"]["summary"]
         chk("check-only" in s_app and "autoload" in s_app, "补充更新保留旧摘要")
 
-        # 3a) 空追加标记不得覆盖旧摘要
-        before_empty = T.load_tree(tmp)["nodes"]["n-0001"]["summary"]
+        # 3a) 空追加标记不得覆盖旧摘要，且不写冗余修订历史、不白加分
+        n1_before = T.load_tree(tmp)["nodes"]["n-0001"]
+        before_empty = n1_before["summary"]
+        before_used = int(n1_before["used"])
+        before_revs = len(T.read_revisions(tmp, "n-0001", limit=0))
         for marker in ("补充", "补充：", "+", "+ "):
             rc_e, out_e = run_cap(note="n-0001 %s" % marker, lang="zh")
-            chk(rc_e == 0 and "空追加" in out_e
-                and T.load_tree(tmp)["nodes"]["n-0001"]["summary"] == before_empty,
-                "空追加不覆盖:%r" % marker)
+            n1_after = T.load_tree(tmp)["nodes"]["n-0001"]
+            chk(rc_e == 0 and "空追加" in out_e and "已更新" not in out_e
+                and n1_after["summary"] == before_empty
+                and int(n1_after["used"]) == before_used
+                and len(T.read_revisions(tmp, "n-0001", limit=0)) == before_revs,
+                "空追加真无副作用:%r" % marker)
 
         # 3b) 标题边界: 节点号开头的标题不当成更新; 时间 10:30 不误拆; 仅 -r 提示
         chk(parse_note("n-0001与n-0002冲突：两者端口撞车")[0] == "add", "节点号标题不误判更新")
@@ -1369,6 +1382,8 @@ def self_check():
             t_prev_day = datetime.datetime(2026, 12, 13, 23, 55, 0).timestamp()
             d_cross = {"last_decay_ts": datetime.datetime.fromtimestamp(t_prev_day).strftime("%Y-%m-%dT%H:%M:%S")}
             chk(_decay_steps(d_cross, now_ts=t_cross) == 1, "跨日至少1步衰减")
+            d_long_idle = {"last_decay_ts": datetime.datetime.fromtimestamp(t_fixed - 20 * 86400).strftime("%Y-%m-%dT%H:%M:%S")}
+            chk(_decay_steps(d_long_idle, now_ts=t_fixed) == MAX_DECAY_STEPS and MAX_DECAY_STEPS < SCORE_CAP, "长期闲置衰减封顶不一次清零")
         finally:
             shutil.rmtree(p3, ignore_errors=True)
 
@@ -1385,7 +1400,8 @@ def self_check():
                 rc_ar = run_archive(ap_root, "n-0001", lang="zh")
             da_arch = T.load_tree(ap_root)
             chk(rc_ar == 0 and da_arch["nodes"]["n-0002"]["parent"] == "root"
-                and "提升" in buf_ar.getvalue(), "归档父节点提升活跃子节点")
+                and "提升" in buf_ar.getvalue()
+                and any(r.get("reason") == "archive" for r in T.read_revisions(ap_root, "n-0001")), "归档父节点提升活跃子节点并记修订")
             buf_pa = _io.StringIO()
             with contextlib.redirect_stdout(buf_pa):
                 run_step(ap_root, note="不应挂到归档父节点：新节点", parent="n-0001", lang="zh")
