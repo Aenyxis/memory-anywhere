@@ -1027,9 +1027,13 @@ def _score_candidates(candidates, angles):
                     n_toks = tokenize(title + " " + " ".join(kws) + " " + summ)
                 hit_toks = ang_toks & n_toks
                 ov = len(hit_toks)
-                # 兜底门槛: 命中 token 须覆盖角度的大半, 且至少一个长 token 命中,
-                # 防 zzzzqqqq 之类生造词靠单个 2-gram 在长摘要里假命中
-                if ov and ov * 2 >= len(ang_toks) and any(len(t) >= 4 for t in hit_toks):
+                # 兜底门槛: 命中 token 须覆盖角度的大半; 英文须至少一个长 token(>=4),
+                # 纯中文因 bigram 长度固定为 2, 要求至少 2 个中文 bigram 命中(防单 2-gram 假命中)
+                has_strong_tok = (
+                    any(len(t) >= 4 for t in hit_toks)
+                    or (bool(_RE_CJK.search(ang)) and sum(1 for t in hit_toks if _RE_CJK.search(t)) >= 2)
+                )
+                if ov and ov * 2 >= len(ang_toks) and has_strong_tok:
                     s += min(1.8, ov * 0.6)
             scores.append(s)
         per[n["id"]] = scores
@@ -1118,24 +1122,27 @@ def _propagate(data, ms_map, alpha=PROP_ALPHA, hops=PROP_HOPS):
     r = dict(ms_map)
     why = {}
     cur = {nid: v for nid, v in ms_map.items() if v > 0}
+    came_from = {}
     for _hop in range(hops):
         nxt = {}
         for src in sorted(cur):
             if cur[src] <= 0:
                 continue
+            prev_src = came_from.get(src)
             for nb, w in graph.get(src, {}).items():
-                if nb not in r:
+                if nb not in r or nb == prev_src:
                     continue
                 delta = alpha * (w / (w + 2.0)) * cur[src]
                 if nb not in nxt or delta > nxt[nb][0]:
-                    nxt[nb] = (delta, "%s→%s" % (src, nb))
+                    nxt[nb] = (delta, "%s→%s" % (src, nb), src)
         if not nxt:
             break
-        for nb, (delta, path) in nxt.items():
+        for nb, (delta, path, _src) in nxt.items():
             r[nb] = r.get(nb, 0.0) + delta
             if nb not in why:
                 why[nb] = path
-        cur = {nb: d for nb, (d, _p) in nxt.items()}
+        cur = {nb: d for nb, (d, _p, _s) in nxt.items()}
+        came_from = {nb: s for nb, (_d, _p, s) in nxt.items()}
     return r, why
 
 
@@ -1778,6 +1785,9 @@ def self_check():
         d_sc["nodes"]["n-0009"]["assoc"] = {"n-0001": 3.0}
         res_2h, _ = search_compact(d_sc, tmp, ["链式状态机", "复现"], n_core=1, n_extra=1)
         chk(len(res_2h) == 2 and res_2h[1][1]["id"] == "n-0009", "2跳联想可达")
+        # 2跳不向源节点回弹自激
+        r_nb, why_nb = _propagate(d_sc, {"n-0003": 4.0, "n-0001": 0.0, "n-0009": 0.0})
+        chk(abs(r_nb["n-0003"] - 4.0) < 1e-9 and "n-0003" not in why_nb and r_nb["n-0009"] > 0, "2跳不回弹自激")
 
         # 整理提示: 人为把新增数推到阈值
         data2 = load_tree(tmp)

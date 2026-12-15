@@ -84,12 +84,14 @@ CASES = [
     ("mcp discover", "n-0005"),
     ("docker layer prune", "n-0006"),
     ("AI 行为树", "n-0010"),
+    ("阶段拆分行为树", "n-0010"),
     ("CAN 500ms", "n-0011"),
 ]
 
 NEGATIVE_CASES = [
     ("ai", "n-0009"),
     ("build", "n-0009"),
+    ("甲乙丙丁", "n-0010"),
 ]
 
 

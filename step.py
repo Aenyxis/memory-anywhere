@@ -111,13 +111,20 @@ def _encode_prev(prev_ids):
     return "-".join(out)
 
 
-def _decode_prev(seg):
+def _decode_prev(seg, nodes=None):
     if not seg:
         return []
     out = []
     for p in seg.split("-"):
         if p.isdigit() and int(p) > 0:
-            out.append("n-%04d" % int(p))
+            num = int(p)
+            nid = "n-%04d" % num
+            if nodes and nid not in nodes:
+                for cand in ("n-%03d" % num, "n-%d" % num):
+                    if cand in nodes:
+                        nid = cand
+                        break
+            out.append(nid)
     return out[:BATON_PREV_MAX]
 
 
@@ -158,7 +165,7 @@ def verify_baton(data, raw_baton, now_ts=None):
     age_mins = cur_mins - tok_mins
     tok_ts = BATON_EPOCH + tok_mins * 60
     crossed_day = datetime.date.fromtimestamp(tok_ts) != datetime.date.fromtimestamp(ts)
-    prev_ids = _decode_prev(prev_seg)
+    prev_ids = _decode_prev(prev_seg, nodes=data.get("nodes"))
     if age_mins < -5:
         return {"state": "invalid", "step": 0, "prev_ids": [], "age_mins": age_mins, "crossed_day": False}
     if age_mins >= BATON_IDLE_MINS or crossed_day:
@@ -352,12 +359,8 @@ def _warn_broken_ref(root, lg, is_mcp, warns, nid, r):
     cands = [c for c in (r, T.strip_ref_anchor(r)) if c]
     root_dir = T.paths(root)["root"]
     if not any(os.path.exists(c if os.path.isabs(c) else os.path.join(root_dir, c)) for c in cands):
-        if is_mcp:
-            warns.append(T.tr(lg, "⚠ `%s` 链接不存在: %s（已写入，建议核对路径）",
-                              "⚠ `%s` broken ref: %s (saved; check the path)") % (nid, r))
-        else:
-            warns.append(T.tr(lg, "⚠ `%s` 链接不存在: %s（已写入，建议核对路径）",
-                              "⚠ `%s` broken ref: %s (saved; check the path)") % (nid, r))
+        warns.append(T.tr(lg, "⚠ `%s` 链接不存在: %s（已写入，建议核对路径）",
+                          "⚠ `%s` broken ref: %s (saved; check the path)") % (nid, r))
 
 
 def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, parent="", lang="zh", style="cli", now_ts=None, valid_until=None):
@@ -859,7 +862,8 @@ def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent=
                 dt_s = (" " + dt) if dt else ""
                 ref_s = ", ".join((n.get("refs") or [])[:2]) or "-"
                 _summ_raw = n.get("summary") or ""
-                summ = _summ_raw[:140] + ("…[截断，用 memory_show/--show 看全文]" if len(_summ_raw) > 140 else "")
+                _trunc = T.tr(lg, "…[截断，用 memory_show/--show 看全文]", "…[truncated; use memory_show/--show]")
+                summ = _summ_raw[:140] + (_trunc if len(_summ_raw) > 140 else "")
                 exp_s = T.tr(lg, " [已过期]", " [EXPIRED]") if T.is_expired(n) else ""
                 print("- %s%s%s %s: %s | %s%s" % (badge, n["id"], dt_s, n["title"], summ, ref_s, exp_s))
         else:
@@ -972,22 +976,23 @@ def run_health_check(root, lang="auto", fallback_lang="", strict=False):
                     red.append(T.tr(lg, "✗ `%s` 的 merged_into 目标无效: %s", "✗ Invalid merged_into target for `%s`: %s") % (nid, mi))
                 elif T.merged_into_cycle(nodes, nid, root_id):
                     red.append(T.tr(lg, "✗ merged_into 链存在环: `%s`", "✗ merged_into cycle detected: `%s`") % nid)
-            if n.get("valid_until") and T.is_expired(n):
-                warn.append(T.tr(lg, "⚠ `%s` 已过期 (valid_until %s)", "⚠ `%s` expired (valid_until %s)") % (nid, n["valid_until"]))
-            for r in n.get("refs") or []:
-                if r.startswith(("http://", "https://")):
-                    continue
-                base = T.strip_ref_anchor(r)
-                found = any(
-                    os.path.exists(c if os.path.isabs(c) else os.path.join(root_dir, c))
-                    for c in (r, base) if c
-                )
-                if not found:
-                    # 置顶/高热节点的坏链等于正文丢失，判红而不是仅告警
-                    if n.get("pin") or int(n.get("seen", 0)) >= 10 or int(n.get("used", 0)) >= 5:
-                        red.append(T.tr(lg, "✗ `%s` 链接不存在(置顶/高频节点): %s", "✗ `%s` broken ref (pinned/hot node): %s") % (nid, r))
-                    else:
-                        warn.append(T.tr(lg, "⚠ `%s` 链接不存在: %s", "⚠ `%s` broken ref: %s") % (nid, r))
+            if n.get("status") != "archived":
+                if n.get("valid_until") and T.is_expired(n):
+                    warn.append(T.tr(lg, "⚠ `%s` 已过期 (valid_until %s)", "⚠ `%s` expired (valid_until %s)") % (nid, n["valid_until"]))
+                for r in n.get("refs") or []:
+                    if r.startswith(("http://", "https://")):
+                        continue
+                    base = T.strip_ref_anchor(r)
+                    found = any(
+                        os.path.exists(c if os.path.isabs(c) else os.path.join(root_dir, c))
+                        for c in (r, base) if c
+                    )
+                    if not found:
+                        # 置顶/高热节点的坏链等于正文丢失，判红而不是仅告警
+                        if n.get("pin") or int(n.get("seen", 0)) >= 10 or int(n.get("used", 0)) >= 5:
+                            red.append(T.tr(lg, "✗ `%s` 链接不存在(置顶/高频节点): %s", "✗ `%s` broken ref (pinned/hot node): %s") % (nid, r))
+                        else:
+                            warn.append(T.tr(lg, "⚠ `%s` 链接不存在: %s", "⚠ `%s` broken ref: %s") % (nid, r))
     hint = T.tidy_hint(data, lang=lg)
     if hint:
         warn.append(hint)
@@ -1343,7 +1348,7 @@ def self_check():
         d_long["nodes"]["n-0001"]["summary"] = "测" * 300
         T.save_tree(d_long, root=tmp, rebuild_md=False)
         rc_long2, out_long3 = run_cap(q="Godot", now_ts=t0 + 300)
-        chk(rc_long2 == 0 and "截断" in out_long3, "摘要截断标记")
+        chk(rc_long2 == 0 and ("截断" in out_long3 or "truncated" in out_long3), "摘要截断标记")
 
         # tidy_ver 递增导致旧令牌自动失效并校准 + merged_into 自动跟随
         d_mg = T.load_tree(tmp)
@@ -1576,11 +1581,24 @@ def self_check():
             rc_ex = T.cmd_explain(argparse.Namespace(root=tmp, q="Godot", lang="zh"))
         chk(rc_ex == 0 and "查询解释" in buf_ex.getvalue() and "最终入选" in buf_ex.getvalue(), "explain输出")
 
-        # 7) 体检绿: 先改掉 n-0001 的坏链 refs, 再断言全绿（坏链高频判红已在 5d 覆盖）
+        # 7) 归档高频坏链不判红 + 英文超长截断标记本地化 + 体检绿
         d_fix = T.load_tree(tmp)
         keep = [r for r in (d_fix["nodes"]["n-0001"].get("refs") or [])
                 if os.path.exists(r if os.path.isabs(r) else os.path.join(tmp, r))]
         d_fix["nodes"]["n-0001"]["refs"] = keep
+        d_fix["nodes"]["n-0001"]["summary"] = "L" * 160
+        T.save_tree(d_fix, root=tmp, rebuild_md=False)
+        rc_en, out_en = run_cap(q="Godot", lang="en")
+        chk(rc_en == 0 and "truncated" in out_en and "截断" not in out_en, "英文截断标记不混中文")
+        # 挂一个高频坏链叶子并归档，确认严格体检仍为绿
+        d_fix = T.load_tree(tmp)
+        d_fix["nodes"]["n-0999"] = dict(d_fix["nodes"]["n-0001"], id="n-0999", parent="root",
+                                        title="ArchivedLeaf", status="archived", seen=20,
+                                        refs=["work/archived_dead_ref.md"])
+        T.save_tree(d_fix, root=tmp, rebuild_md=False)
+        with contextlib.redirect_stdout(_io.StringIO()):
+            chk(run_health_check(tmp, strict=True) == 0, "已归档高频坏链不判红")
+        d_fix["nodes"].pop("n-0999", None)
         T.save_tree(d_fix, root=tmp, rebuild_md=False)
         with contextlib.redirect_stdout(_io.StringIO()):
             chk(run_health_check(tmp) == 0, "体检通过")
