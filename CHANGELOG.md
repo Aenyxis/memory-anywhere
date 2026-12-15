@@ -9,6 +9,7 @@ All notable changes to **Memory Anywhere** are documented in this file.
 - **True no-op empty append & archive revision**: `step.py` now validates empty append markers (`+`, `补充：`) and cycle-creating reparents before recording a revision or boosting node heat/use counts; `step.py --archive` now records a pre-archive revision snapshot to match `tree.py update --status archived`.
 - **Matching & Windows UID consistency**: `_kw_match` enforces ASCII word boundaries on ≥4-char keyword substring matches (`build` no longer matches `rebuild` while keeping `build-cache`); `_with_root_uid` normalizes Windows path casing before hashing legacy roots.
 - **Benchmark coverage**: added Chinese/mixed-language recall cases and negative false-positive gates (`ai`/`build` vs `Email rebuild pipeline`) to `bench/run_bench.py`.
+- **CLI/MCP parity & events rotation**: `step.py` accepts `--query` as an alias of the positional query (parity with MCP `memory_step query=`); `events.jsonl` now rotates at 512 KB into at most 2 timestamped archives under `memory/` instead of growing unbounded. Version metadata is `1.2.1`.
 
 ## v1.2.0 (2026-12-14) — Correctness Hardening, Time Validity & Diagnostics
 
@@ -21,7 +22,7 @@ All notable changes to **Memory Anywhere** are documented in this file.
 - **MCP dual-era support**: legacy `initialize` + MCP 2026-07-28 stateless `server/discover` / per-request `_meta` / cache hints, with compact server `instructions` in both initialize and discover results.
 - **Time validity & revision history**: optional `valid_until` (`YYYY-MM-DD`) via CLI/MCP; expired nodes flagged on recall/show/tidy; pre-change snapshots appended to `memory/revisions/<id>.jsonl` on replace/merge and browsable through `show`.
 - **Time-proportional decay**: -1 per elapsed 6 hours (at least one step on a calendar-day change, capped at 30 steps per commit); tidy dormancy also considers 30 days, not only rounds.
-- **Diagnostics**: `step.py --stats`, `step.py --explain-query "..."`, and `bench/run_bench.py --check` (synthetic retrieval regression gate wired into CI). Version metadata is now `1.2.0`; CI covers Python 3.9–3.13.
+- **Diagnostics**: `step.py --stats`, `step.py --explain-query "..."`, and `bench/run_bench.py --check` (synthetic retrieval regression gate wired into CI); CI covers Python 3.9–3.13.
 
 ## v1.1.0 (2026-12-14) — Stateless Relay Baton & Drift Recalibration
 

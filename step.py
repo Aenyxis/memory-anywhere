@@ -1498,6 +1498,8 @@ def main(argv=None):
 
     ap = argparse.ArgumentParser(description="Memory Anywhere self-bootstrapping stepper (commit previous + recall next)")
     ap.add_argument("q", nargs="?", default="", help="Next topic query (omit to commit only)")
+    ap.add_argument("--query", dest="query_alias", default=None,
+                    help="Alias of positional query (parity with MCP memory_step query=)")
     ap.add_argument("-n", "--note", default="", help="Note: 'Title: takeaway' to add, 'n-0001 new' to update")
     ap.add_argument("-r", "--ref", action="append", default=[], help="Absolute file path, work/ relative path, or URL")
     ap.add_argument("-u", "--used", default="", help="Used node IDs from prior step (comma-separated)")
@@ -1538,8 +1540,9 @@ def main(argv=None):
         lg = T.resolve_lang(a.lang)
         print(T.tr(lg, "⚠ 记忆树忙，请稍后重试", "⚠ Memory tree busy, please retry shortly"))
         return 1
-    return run_step(a.root, q=a.q, note=a.note, refs=a.ref, used=a.used, force_decay=a.force_decay,
-                    parent=a.parent, lang=a.lang, baton=a.baton, valid_until=a.valid_until)
+    return run_step(a.root, q=(a.q or a.query_alias or ""), note=a.note, refs=a.ref, used=a.used,
+                    force_decay=a.force_decay, parent=a.parent, lang=a.lang, baton=a.baton,
+                    valid_until=a.valid_until)
 
 
 if __name__ == "__main__":

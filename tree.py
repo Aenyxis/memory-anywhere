@@ -330,6 +330,36 @@ def save_tree(data, root=None, rebuild_md=True):
             _stderr_warn("⚠ TREE.md render failed (tree.json committed): %s" % e)
 
 
+EVENT_ROTATE_BYTES = 512 * 1024  # events.jsonl 超过此大小滚动归档
+EVENT_KEEP_ARCHIVES = 2          # 最多保留的归档份数（更旧的自动删除）
+
+
+def rotate_events(root=None):
+    """events.jsonl 超过阈值时滚动为 events-<时间戳>.jsonl，仅保留最近 EVENT_KEEP_ARCHIVES 份。
+
+    Best-effort：并发场景下 os.replace 可能因文件被占用而失败，只告警不中断，
+    下一次追加会重试；调用方通常已持有 tree_lock（可重入）。
+    """
+    p = paths(root)
+    try:
+        if not os.path.isfile(p["events"]) or os.path.getsize(p["events"]) < EVENT_ROTATE_BYTES:
+            return None
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dest = os.path.join(p["mem"], "events-%s.jsonl" % stamp)
+        os.replace(p["events"], dest)
+        olds = sorted(f for f in os.listdir(p["mem"])
+                      if re.fullmatch(r"events-\d{8}-\d{6}\.jsonl", f))
+        for f in olds[:-EVENT_KEEP_ARCHIVES] if len(olds) > EVENT_KEEP_ARCHIVES else []:
+            try:
+                os.remove(os.path.join(p["mem"], f))
+            except OSError:
+                pass
+        return dest
+    except OSError as e:
+        _stderr_warn("⚠ events.jsonl rotate failed (non-fatal): %s" % e)
+        return None
+
+
 def log_event(ev, root=None):
     p = paths(root)
     try:
@@ -338,6 +368,7 @@ def log_event(ev, root=None):
         row.update(ev)
         with io.open(p["events"], "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        rotate_events(root)
     except OSError as e:
         _stderr_warn("⚠ events.jsonl append failed: %s" % e)
 
