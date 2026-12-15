@@ -50,8 +50,9 @@ BATON_REMIND_EVERY = 6    # 长对话周期性轻量校准间隔（每 6 步提�
 _NODE_ID_RE = re.compile(r"^(n-\d{3,})(?:$|(?:\s+|[:：\-]\s*)(.*))$", re.I | re.S)
 _APPEND_RE = re.compile(r"^(?:补充\s*[:：]?\s*|\+\s*)(.*)$", re.S)
 _EXPLICIT_KW_RE = re.compile(r"\s*[\[【]([^\]】]{1,80})[\]】]\s*$")
-_BATON_RE = re.compile(r"^s(\d+)\.([0-9a-z]+)\.([0-9a-f]{4})$", re.I)
+_BATON_RE = re.compile(r"^s(\d+)\.([0-9a-z]+)(?:\.(\d+(?:-\d+){0,3}))?\.([0-9a-f]{4})$", re.I)
 _B36_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
+BATON_PREV_MAX = 4              # 接力棒携带的上轮展示节点数上限(统一排序的 novelty 折扣)
 
 
 # ============================================================
@@ -78,6 +79,15 @@ def _baton_salt(data):
     created = str(root_node.get("created") or "")
     tidy_ver = int(data.get("tidy_ver", 0))
     uid = str(data.get("root_uid") or "legacy")
+    return "ma-baton-v3|%s|%s|%d" % (uid, created, tidy_ver)
+
+
+def _baton_salt_v2(data):
+    root_id = data.get("root", "root")
+    root_node = (data.get("nodes") or {}).get(root_id) or {}
+    created = str(root_node.get("created") or "")
+    tidy_ver = int(data.get("tidy_ver", 0))
+    uid = str(data.get("root_uid") or "legacy")
     return "ma-baton-v2|%s|%s|%d" % (uid, created, tidy_ver)
 
 
@@ -89,42 +99,71 @@ def _resolve_merged(nodes, nid, root_id="root"):
     return T.resolve_merged(nodes, nid, root_id)
 
 
-def issue_baton(data, step_num, now_ts=None):
+def _encode_prev(prev_ids):
+    """节点号列表 -> 紧凑数字段(如 1-4-12), 仅接受 n-<num> 形式, 超限截断。"""
+    out = []
+    for x in prev_ids or ():
+        m = re.fullmatch(r"n-(\d+)", str(x).strip().lower())
+        if m and int(m.group(1)) > 0:
+            out.append(str(int(m.group(1))))
+        if len(out) >= BATON_PREV_MAX:
+            break
+    return "-".join(out)
+
+
+def _decode_prev(seg):
+    if not seg:
+        return []
+    out = []
+    for p in seg.split("-"):
+        if p.isdigit() and int(p) > 0:
+            out.append("n-%04d" % int(p))
+    return out[:BATON_PREV_MAX]
+
+
+def issue_baton(data, step_num, now_ts=None, prev_ids=()):
     step_i = max(1, int(step_num))
     ts = time.time() if now_ts is None else float(now_ts)
     mins = max(0, int((ts - BATON_EPOCH) // 60))
     payload = "s%d.%s" % (step_i, _b36_encode(mins))
+    prev_seg = _encode_prev(prev_ids)
+    if prev_seg:
+        payload += "." + prev_seg
     return "%s.%s" % (payload, _baton_sig(payload, _baton_salt(data)))
 
 
 def verify_baton(data, raw_baton, now_ts=None):
     raw = (raw_baton or "").strip().lower()
     if not raw:
-        return {"state": "missing", "step": 0, "age_mins": 0, "crossed_day": False}
+        return {"state": "missing", "step": 0, "prev_ids": [], "age_mins": 0, "crossed_day": False}
     m = _BATON_RE.match(raw)
     if not m:
-        return {"state": "invalid", "step": 0, "age_mins": 0, "crossed_day": False}
-    step_s, min_s, sig_s = m.groups()
-    payload = "s%s.%s" % (step_s, min_s)
-    if _baton_sig(payload, _baton_salt(data)) != sig_s:
-        return {"state": "invalid", "step": 0, "age_mins": 0, "crossed_day": False}
+        return {"state": "invalid", "step": 0, "prev_ids": [], "age_mins": 0, "crossed_day": False}
+    step_s, min_s, prev_seg, sig_s = m.groups()
     step_i = int(step_s)
     if step_i < 1:
-        return {"state": "invalid", "step": 0, "age_mins": 0, "crossed_day": False}
+        return {"state": "invalid", "step": 0, "prev_ids": [], "age_mins": 0, "crossed_day": False}
+    # v3 棒(payload 含 prev 段)用 v3 盐验签; v2 旧棒回退 v2 盐(无折扣信息)
+    payload = "s%s.%s" % (step_s, min_s) + (("." + prev_seg) if prev_seg else "")
+    sig_ok = (_baton_sig(payload, _baton_salt(data)) == sig_s
+              or (not prev_seg and _baton_sig(payload, _baton_salt_v2(data)) == sig_s))
+    if not sig_ok:
+        return {"state": "invalid", "step": 0, "prev_ids": [], "age_mins": 0, "crossed_day": False}
     try:
         tok_mins = _b36_decode(min_s)
     except ValueError:
-        return {"state": "invalid", "step": 0, "age_mins": 0, "crossed_day": False}
+        return {"state": "invalid", "step": 0, "prev_ids": [], "age_mins": 0, "crossed_day": False}
     ts = time.time() if now_ts is None else float(now_ts)
     cur_mins = max(0, int((ts - BATON_EPOCH) // 60))
     age_mins = cur_mins - tok_mins
     tok_ts = BATON_EPOCH + tok_mins * 60
     crossed_day = datetime.date.fromtimestamp(tok_ts) != datetime.date.fromtimestamp(ts)
+    prev_ids = _decode_prev(prev_seg)
     if age_mins < -5:
-        return {"state": "invalid", "step": 0, "age_mins": age_mins, "crossed_day": False}
+        return {"state": "invalid", "step": 0, "prev_ids": [], "age_mins": age_mins, "crossed_day": False}
     if age_mins >= BATON_IDLE_MINS or crossed_day:
-        return {"state": "stale", "step": step_i, "age_mins": age_mins, "crossed_day": crossed_day}
-    return {"state": "ok", "step": step_i, "age_mins": age_mins, "crossed_day": False}
+        return {"state": "stale", "step": step_i, "prev_ids": prev_ids, "age_mins": age_mins, "crossed_day": crossed_day}
+    return {"state": "ok", "step": step_i, "prev_ids": prev_ids, "age_mins": age_mins, "crossed_day": False}
 
 
 # ============================================================
@@ -732,7 +771,8 @@ def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent=
                     commit_ev["baton"] = bv["state"]
             shown = []
             if angles:
-                results, _ = T.search_compact(data, root, angles, n_core=3, n_extra=1)
+                _demote = list(bv.get("prev_ids") or ()) if bv and bv.get("state") == "ok" else []
+                results, _ = T.search_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=_demote)
                 shown = [n["id"] for _, n, _ in results]
                 for nid in shown:
                     data["nodes"][nid]["seen"] = int(data["nodes"][nid].get("seen", 0)) + 1
@@ -763,7 +803,8 @@ def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent=
         data = T.load_tree(root, readonly=True)
         lg = T.resolve_lang(lang, text=chat_text, data=data, fallback=fallback_lang)
         bv = verify_baton(data, baton, now_ts=now_ts)
-        results, _ = T.search_compact(data, root, angles, n_core=3, n_extra=1)
+        _demote = list(bv.get("prev_ids") or ()) if bv and bv.get("state") == "ok" else []
+        results, _ = T.search_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=_demote)
         hint = T.tidy_hint(data, lang=lg)
         readonly_fallback = True
 
@@ -797,7 +838,8 @@ def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent=
             if ru in nodes and ru != root_id:
                 hint_id = ru
                 break
-    new_baton = issue_baton(data, next_step, now_ts=now_ts)
+    _shown_ids = [n["id"] for _, n, _ in results]
+    new_baton = issue_baton(data, next_step, now_ts=now_ts, prev_ids=_shown_ids)
 
     if commit_line:
         print(commit_line)
@@ -1250,7 +1292,7 @@ def self_check():
 
         # 5h) 无状态接力棒: 冷启动 / 正常递增 / 漏棒校准 / 篡改校准 / 隔夜重置 / 高步数静默 / 子代理并发 / tidy_ver 失效 / merged_into 跟随
         def _grab_baton(txt):
-            m = re.search(r"(s\d+\.[0-9a-z]+\.[0-9a-f]{4})", txt)
+            m = re.search(r"(s\d+\.[0-9a-z]+(?:\.\d+(?:-\d+){0,3})?\.[0-9a-f]{4})", txt)
             return m.group(1) if m else ""
 
         t0 = 1765700000.0

@@ -118,7 +118,11 @@ AUTO_ASSOC_K = 2                # add 时自动连接的跨枝近邻数
 AUTO_ASSOC_W = 0.75             # 自动跨枝联想初始权重(低于真实共现 1.0 与手工虫洞 3.0)
 BODY_EXTS = (".md", ".txt", ".py", ".gd", ".json", ".jsonl", ".yaml", ".yml", ".csv", ".cfg", ".ini")
 BODY_MAX_BYTES = 512 * 1024
-HEAT_W = 0.15                   # 热分对检索排序的加成系数(×min(score,20))
+# 统一排序: final = relevance * prior(score) * novelty(prev-shown)
+PROP_ALPHA = 0.35               # 联想图传播系数(2 跳内沿边权衰减回流相关度)
+PROP_HOPS = 2                   # 相关度传播最大跳数
+PRIOR_MAX = 0.3                 # 热度先验上限: prior ∈ [1, 1.3], 只做同分 tie-break, 不跨级压强匹配
+NOVELTY_DISCOUNT = 0.55         # 接力棒上一轮展示节点的短期折扣(软降权, 非硬排除)
 LEAF_SIBLING_DEPTH = 3          # 自动挂载: 最相近节点是此深度及以下的叶子时, 改挂为它的兄弟
 MAX_PARENT_DEPTH = 3            # 自动挂载点的最大深度(root 子节点深度=1)
 PARENT_HEAD_W = 0.6             # 自动挂载: 标题/关键词 2-gram 重合权重
@@ -1107,175 +1111,126 @@ def body_hits(root, cand_nodes, angles):
     return out
 
 
-def _diffuse_assoc(data, candidates, core_ids, core_branches, ms_map, include_kw_fallback=False):
-    """沿联想图 1~2 跳扩散，综合边权、多源汇合、查询相关度、父子降权与高热度Hub抑制排序。"""
-    nodes = data.get("nodes", {})
-    root_id = data.get("root", "root")
+def _propagate(data, ms_map, alpha=PROP_ALPHA, hops=PROP_HOPS):
+    """沿联想图把相关度传播 1~2 跳: r = ms + Σ edgescale(w)·ms(源) 的回流。
+    返回 ({nid: r}, {nid: 传播路径})。统一替代旧五因子扩散: 跨枝联想即高 r 的他枝节点。"""
     graph = build_graph(data)
-    act, why = {}, {}
-
-    def edge(w):
-        return w / (w + 2.0)
-
-    hop1 = {}
-    for src in sorted(core_ids):
-        for nb, w in graph.get(src, {}).items():
-            if nb in core_ids or nb not in nodes:
+    r = dict(ms_map)
+    why = {}
+    cur = {nid: v for nid, v in ms_map.items() if v > 0}
+    for _hop in range(hops):
+        nxt = {}
+        for src in sorted(cur):
+            if cur[src] <= 0:
                 continue
-            v = edge(w)
-            if nb not in hop1:
-                hop1[nb] = (v, "%s→%s" % (src, nb))
-            else:
-                pv, pp = hop1[nb]
-                hop1[nb] = (max(pv, v) + 0.35 * min(pv, v), pp if pv >= v else "%s→%s" % (src, nb))
-    for nb, (v, p) in hop1.items():
-        act[nb], why[nb] = v, p
-    for h, (v1, p1) in hop1.items():
-        for nb, w in graph.get(h, {}).items():
-            if nb in core_ids or nb == h or nb not in nodes:
-                continue
-            v = v1 * edge(w) * 0.65
-            if v > act.get(nb, 0.0):
-                act[nb], why[nb] = v, "%s→%s" % (p1, nb)
-
-    if include_kw_fallback and core_ids:
-        core_kws = set()
-        for cid in core_ids:
-            core_kws |= {k.lower() for k in (nodes[cid].get("keywords") or [])}
-        for n in candidates:
-            nid = n["id"]
-            if nid in core_ids:
-                continue
-            shared = {k.lower() for k in (n.get("keywords") or [])} & core_kws
-            if shared:
-                act[nid] = act.get(nid, 0.0) + 0.15 * len(shared)
-                why[nid] = (why.get(nid, "") + " +共享词:%s" % "/".join(sorted(shared)[:2])).strip()
-
-    core_family = set()
-    for cid in core_ids:
-        par = nodes[cid].get("parent")
-        if par and par != root_id:
-            core_family.add(par)
-    for n in candidates:
-        if n.get("parent") in core_ids:
-            core_family.add(n["id"])
-
-    ranked = []
-    for nid, v in act.items():
-        if nid not in nodes:
-            continue
-        ms = ms_map.get(nid, 0.0)
-        if not include_kw_fallback and v < 0.24 and ms < 0.6:
-            continue
-        cross = bool(core_branches) and (top_branch(data, nid) not in core_branches)
-        rel_boost = 1.0 + min(1.2, 0.35 * ms)
-        cross_boost = 1.25 if (cross and (v >= 0.26 or ms > 0)) else 1.0
-        fam_pen = 0.50 if nid in core_family else 1.0
-        hub_damp = 1.0 / (1.0 + 0.06 * max(0, len(graph.get(nid, {})) - 4))
-        fv = v * rel_boost * cross_boost * fam_pen * hub_damp
-        ranked.append((fv, "跨枝联想" if cross else "联想", nodes[nid], why[nid]))
-    ranked.sort(key=lambda x: (-x[0], -int(x[2].get("score", 0)), x[2]["id"]))
-    return ranked
+            for nb, w in graph.get(src, {}).items():
+                if nb not in r:
+                    continue
+                delta = alpha * (w / (w + 2.0)) * cur[src]
+                if nb not in nxt or delta > nxt[nb][0]:
+                    nxt[nb] = (delta, "%s→%s" % (src, nb))
+        if not nxt:
+            break
+        for nb, (delta, path) in nxt.items():
+            r[nb] = r.get(nb, 0.0) + delta
+            if nb not in why:
+                why[nb] = path
+        cur = {nb: d for nb, (d, _p) in nxt.items()}
+    return r, why
 
 
-def search_compact(data, root, angles, n_core=3, n_extra=1):
-    """精简三区检索(供 step.py 用): 返回 (results, weak_flag)
-    results = [(tag, node, detail)], 最多 n_core 条核心 + n_extra 条跨枝联想/冷枝。"""
+def rank_candidates(data, root, angles, demote_ids=()):
+    """统一评分引擎: relevance(匹配+正文+传播) × prior(有界热度) × novelty(短期折扣)。
+    返回按 final 分降序的 dict 列表(ms/relevance/prior/novelty/final/tag/per_angle/body)。"""
     nodes = data.get("nodes", {})
     root_id = data.get("root", "root")
     candidates = [n for nid, n in nodes.items() if nid != root_id and n.get("status") != "archived"]
     if not candidates or not angles:
-        return [], False
-
+        return [], list(angles or [])
     per = _score_candidates(candidates, angles)
     weak_angles = [ang for i, ang in enumerate(angles) if max(v[i] for v in per.values()) < STRONG_HIT]
     body = body_hits(root, candidates, weak_angles) if weak_angles else {}
-
     ms_map = {}
-    scored = []
     for n in candidates:
         ms = sum(per[n["id"]])
-        tag = ""
         if n["id"] in body:
             ms += body[n["id"]][0]
-            tag = "正文:%s" % "/".join(body[n["id"]][1])
         ms_map[n["id"]] = ms
-        if ms > 0:
-            heat_bonus = HEAT_W * min(int(n.get("score", 0)), 20)
-            scored.append((ms + heat_bonus, ms, n, tag))
-    scored.sort(key=lambda x: (-x[0], -int(x[2].get("score", 0)), x[2]["id"]))
-    core = [x for x in scored if x[1] >= CORE_MIN][:n_core]
-    picked = [("核心", n, tag) for _, _, n, tag in core]
-    picked_ids = {n["id"] for _, n, _ in picked}
-    core_branches = {top_branch(data, nid) for nid in picked_ids}
-
-    # 补充位: 沿联想图 1~2 跳综合排序; 若联想边弱且零查询重合，优先让高相关冷枝胜出
-    if n_extra > 0:
-        extra_cands = _diffuse_assoc(data, candidates, picked_ids, core_branches, ms_map, include_kw_fallback=False)
-        cur_round = int(data.get("round", 0))
-        rel = []
-        for _, ms, n, _ in scored:
-            if n["id"] in picked_ids:
-                continue
-            idle = max(0, cur_round - int(n.get("last_round", 0)))
-            rel.append((ms / (1.0 + 0.3 * int(n.get("score", 0))) * (1.0 + 0.05 * min(idle, 40)), ms, n))
-        rel.sort(key=lambda x: (-x[0], x[2]["id"]))
-
-        added_extra = 0
-        for fv, kind, n, w in extra_cands:
-            if added_extra >= n_extra:
-                break
-            if ms_map.get(n["id"], 0.0) == 0.0 and fv < 0.35 and rel and rel[0][1] >= CORE_MIN:
-                break
-            picked.append((kind, n, w))
-            picked_ids.add(n["id"])
-            added_extra += 1
-
-        need = (len(core) + n_extra) - len(picked)
-        if need > 0:
-            for _, _, n in rel:
-                if n["id"] in picked_ids:
-                    continue
-                picked.append(("冷枝", n, "相关但冷"))
-                picked_ids.add(n["id"])
-                need -= 1
-                if need <= 0:
-                    break
-    return picked, (not core)
-
-
-def explain_compact(data, root, angles, n_core=3, n_extra=1):
-    """Explain recall scoring: per-angle scores, body fallback, heat bonus and final selection."""
-    nodes = data.get("nodes", {})
-    root_id = data.get("root", "root")
-    candidates = [n for nid, n in nodes.items()
-                  if nid != root_id and n.get("status") != "archived"]
-    if not candidates or not angles:
-        return {"angles": angles, "weak_angles": [], "rows": [], "results": [], "weak": True}
-    per = _score_candidates(candidates, angles)
-    weak_angles = [ang for i, ang in enumerate(angles)
-                   if max(v[i] for v in per.values()) < STRONG_HIT]
-    body = body_hits(root, candidates, weak_angles) if weak_angles else {}
+    rel_map, why = _propagate(data, ms_map)
+    demote = set(demote_ids or ())
     rows = []
     for n in candidates:
-        vals = per.get(n["id"], [])
-        ms = sum(vals)
-        b = body.get(n["id"])
-        if b:
-            ms += b[0]
-        heat_bonus = HEAT_W * min(int(n.get("score", 0)), 20)
-        if ms > 0:
-            rows.append({
-                "id": n["id"],
-                "title": n.get("title", ""),
-                "per_angle": vals,
-                "body": b[0] if b else 0.0,
-                "body_angles": b[1] if b else [],
-                "heat_bonus": heat_bonus,
-                "total": ms + heat_bonus,
-            })
-    rows.sort(key=lambda x: (-x["total"], -int((nodes.get(x["id"]) or {}).get("score", 0)), x["id"]))
-    results, weak = search_compact(data, root, angles, n_core=n_core, n_extra=n_extra)
+        nid = n["id"]
+        ms = ms_map[nid]
+        rel = rel_map.get(nid, 0.0)
+        if ms <= 0 and rel <= 0:
+            continue
+        prior = 1.0 + PRIOR_MAX * min(int(n.get("score", 0)), 20) / 20.0
+        novelty = NOVELTY_DISCOUNT if nid in demote else 1.0
+        tag = ""
+        if nid in body:
+            tag = "正文:%s" % "/".join(body[nid][1])
+        if nid in why and ms < CORE_MIN:
+            tag = ("+" + why[nid]) if tag else why[nid]
+        rows.append({
+            "node": n, "ms": ms, "per_angle": per[nid],
+            "body": body[nid][0] if nid in body else 0.0,
+            "body_angles": body[nid][1] if nid in body else [],
+            "relevance": rel, "prior": prior, "novelty": novelty,
+            "final": rel * prior * novelty, "tag": tag,
+        })
+    rows.sort(key=lambda x: (-x["final"], -x["ms"], x["node"]["id"]))
+    return rows, weak_angles
+
+
+def search_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=()):
+    """统一引擎检索(供 step.py 用): 核心 = 原始匹配达标的前 n_core;
+    补充位 = 同一排序最高分未入选者, 若有分数接近(≥60%)的他枝节点则优先他枝保多样性。
+    返回 (results, weak_flag), results = [(tag, node, detail)]。"""
+    rows, _weak = rank_candidates(data, root, angles, demote_ids=demote_ids)
+    if not rows:
+        return [], True
+    core_rows = [r for r in rows if r["ms"] >= CORE_MIN][:n_core]
+    picked = [("核心", r["node"], r["tag"]) for r in core_rows]
+    picked_ids = {r["node"]["id"] for r in core_rows}
+    if n_extra > 0:
+        core_branches = {top_branch(data, nid) for nid in picked_ids}
+        # 补充位策略: 默认取 final 最高未入选者; 若存在不同主干且分数≥其 60%, 优先他枝。
+        # 跨枝是多样性增益而非门票——强相关冷枝(7.5)不应让位给弱传播他枝(0.96)。
+        rest = [r for r in rows if r["node"]["id"] not in picked_ids]
+        extra = None
+        if rest:
+            best = rest[0]
+            cross_best = None
+            for r in rest:
+                if core_rows and top_branch(data, r["node"]["id"]) not in core_branches:
+                    cross_best = r
+                    break
+            extra = cross_best if (cross_best is not None and cross_best["final"] >= 0.6 * best["final"]) else best
+        if extra is not None:
+            en = extra["node"]
+            cross = bool(core_branches) and top_branch(data, en["id"]) not in core_branches
+            kind = "跨枝联想" if cross else ("联想" if extra["ms"] < CORE_MIN else "冷枝")
+            picked.append((kind, en, extra["tag"]))
+    return picked, (not core_rows)
+
+
+def explain_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=()):
+    """Explain recall scoring: per-angle scores, body fallback, unified
+    relevance/prior/novelty factors and final selection."""
+    ranked, weak_angles = rank_candidates(data, root, angles, demote_ids=demote_ids)
+    rows = [{
+        "id": r["node"]["id"],
+        "title": r["node"].get("title", ""),
+        "per_angle": r["per_angle"],
+        "body": r["body"],
+        "body_angles": r["body_angles"],
+        "relevance": r["relevance"],
+        "prior": r["prior"],
+        "novelty": r["novelty"],
+        "total": r["final"],
+    } for r in ranked]
+    results, weak = search_compact(data, root, angles, n_core=n_core, n_extra=n_extra, demote_ids=demote_ids)
     return {"angles": angles, "weak_angles": weak_angles, "rows": rows, "results": results, "weak": weak}
 
 
@@ -1292,11 +1247,12 @@ def cmd_explain(a):
         ", ".join(ex["weak_angles"]) or "-"))
     for row in ex["rows"][:12]:
         print(tr(lg,
-                 "  - `%s` %s | total=%.2f | per_angle=%s | body=%.2f(%s) | heat=%.2f",
-                 "  - `%s` %s | total=%.2f | per_angle=%s | body=%.2f(%s) | heat=%.2f") % (
+                 "  - `%s` %s | total=%.2f | per_angle=%s | body=%.2f(%s) | rel=%.2f prior=%.2f nov=%.2f",
+                 "  - `%s` %s | total=%.2f | per_angle=%s | body=%.2f(%s) | rel=%.2f prior=%.2f nov=%.2f") % (
             row["id"], row["title"][:30], row["total"],
             "/".join("%.1f" % x for x in row["per_angle"]),
-            row["body"], ",".join(row["body_angles"]) or "-", row["heat_bonus"]))
+            row["body"], ",".join(row["body_angles"]) or "-",
+            row["relevance"], row["prior"], row["novelty"]))
     print(tr(lg, "最终入选:", "Final selection:"))
     for kind, n, detail in ex["results"]:
         print("  - [%s] `%s` %s | %s" % (kind, n["id"], n.get("title", "")[:30], detail))
@@ -1347,45 +1303,31 @@ def cmd_query(a):
                  "(empty tree) Add reusable takeaways after tasks with `step.py -n` or `tree.py add`."))
         return 0
 
-    # 1. 核心主枝: 元数据匹配, 弱角度再走正文兜底
-    per = _score_candidates(candidates, angles)
-    weak_angles = [ang for i, ang in enumerate(angles) if max(v[i] for v in per.values()) < STRONG_HIT]
-    body = body_hits(a.root, candidates, weak_angles) if weak_angles else {}
-
-    ms_map = {}
-    scored = []
-    for n in candidates:
-        ms = sum(per[n["id"]])
-        tag = ""
-        if n["id"] in body:
-            ms += body[n["id"]][0]
-            tag = "正文命中:%s" % "/".join(body[n["id"]][1])
-        ms_map[n["id"]] = ms
-        if ms > 0:
-            heat_bonus = HEAT_W * min(int(n.get("score", 0)), 20)
-            scored.append((ms + heat_bonus, ms, n, tag))
-    scored.sort(key=lambda x: (-x[0], -int(x[2].get("score", 0)), x[2]["id"]))
-    core = [x for x in scored if x[1] >= CORE_MIN][: n_core]
+    # 统一评分: relevance × prior × novelty(本命令无会话上下文, novelty=1)
+    ranked, _weak = rank_candidates(data, a.root, angles)
+    by_id = {r["node"]["id"]: r for r in ranked}
+    core = [(r["final"], r["ms"], r["node"], r["tag"]) for r in ranked if r["ms"] >= CORE_MIN][: n_core]
     core_ids = {x[2]["id"] for x in core}
     core_branches = {top_branch(data, nid) for nid in core_ids}
 
-    # 2. 联想扩散: 复用统一 1~2 跳扩散与抗噪声排序 + 共享关键词兜底
-    diffused = _diffuse_assoc(data, candidates, core_ids, core_branches, ms_map, include_kw_fallback=True)
-    cross = [(fv, ("%s %s" % (kind, detail)).strip(), n) for fv, kind, n, detail in diffused[: n_cross]]
+    # 2. 联想区: 同一排序中核心之外的派生相关节点(跨枝优先, 标注传播路径)
+    cross = []
+    for r in ranked:
+        if len(cross) >= n_cross:
+            break
+        nid = r["node"]["id"]
+        if nid in core_ids or r["ms"] >= CORE_MIN:
+            continue
+        kind = "跨枝联想" if (core_branches and top_branch(data, nid) not in core_branches) else "联想"
+        cross.append((r["final"], ("%s %s" % (kind, r["tag"])).strip(), r["node"]))
     used_ids = core_ids | {n["id"] for _, _, n in cross}
 
-    # 3. 冷枝: 先「相关但冷」(弱匹配/挤出核心区的低热节点), 最后 1 位留给随机灵感(含已归档)
-    cur_round = int(data.get("round", 0))
-    rel_pool = []
-    for _, ms, n, _ in scored:
-        if n["id"] in used_ids:
-            continue
-        idle = max(0, cur_round - int(n.get("last_round", 0)))
-        rel_pool.append((ms / (1.0 + 0.3 * int(n.get("score", 0))) * (1.0 + 0.05 * min(idle, 40)), n))
-    rel_pool.sort(key=lambda x: (-x[0], x[1]["id"]))
+    # 3. 冷枝: 相关但冷(同一排序的弱匹配尾部) + 随机灵感(含已归档)
+    rel_pool = [r for r in ranked if r["node"]["id"] not in used_ids and r["ms"] < CORE_MIN]
     n_rel = n_cold - 1 if n_cold >= 2 else n_cold
-    cold = [(n, "相关但冷") for _, n in rel_pool[:n_rel]]
+    cold = [(r["node"], "相关但冷") for r in rel_pool[:n_rel]]
     taken = used_ids | {n["id"] for n, _ in cold}
+    cur_round = int(data.get("round", 0))
 
     seed_h = hashlib.md5(("%d:%s" % (cur_round, a.q)).encode("utf-8")).hexdigest()
     rnd_pool = []
@@ -1423,6 +1365,8 @@ def cmd_query(a):
     if core:
         for _, ms, n, tag in core:
             t_disp = tag.replace("正文:", "body:") if (lg != "zh" and tag.startswith("正文:")) else tag
+            if lg == "zh" and t_disp.startswith("正文:"):
+                t_disp = "正文命中:" + t_disp[len("正文:"):]
             print(fmt(n, tr(lg, "匹配:%.1f%s", "match:%.1f%s") % (ms, (" " + t_disp) if t_disp else "")))
     else:
         print(tr(lg, "  (0 命中)", "  (0 hits)"))
@@ -1824,7 +1768,7 @@ def self_check():
         d_sc["nodes"]["n-0008"]["keywords"] = ["车规", "回滚"]
         add_assoc(d_sc["nodes"], "n-0006", "n-0007", 0.45)
         res_sc, _ = search_compact(d_sc, tmp, ["车规", "验签"], n_core=1, n_extra=1)
-        chk(len(res_sc) == 2 and res_sc[1][0] == "冷枝" and res_sc[1][1]["id"] == "n-0008", "弱噪声让位冷枝")
+        chk(len(res_sc) == 2 and res_sc[1][1]["id"] == "n-0008", "弱噪声让位冷枝")
         # 2 跳可达: n-0003(核心) -> n-0001(父,被降权,无查询词) -> n-0009(2跳跨枝强边且相关)
         d_sc["nodes"]["n-0009"] = dict(d_sc["nodes"]["n-0005"], id="n-0009", parent="n-0005",
                                        title="状态机复现工具", keywords=["状态机", "复现"], summary="确定性回放", score=0, assoc={})
@@ -1833,7 +1777,7 @@ def self_check():
         d_sc["nodes"]["n-0001"]["assoc"] = {"n-0003": 1.0, "n-0009": 3.0}
         d_sc["nodes"]["n-0009"]["assoc"] = {"n-0001": 3.0}
         res_2h, _ = search_compact(d_sc, tmp, ["链式状态机", "复现"], n_core=1, n_extra=1)
-        chk(len(res_2h) == 2 and res_2h[1][1]["id"] == "n-0009" and res_2h[1][2].count("→") == 2, "2跳联想可达")
+        chk(len(res_2h) == 2 and res_2h[1][1]["id"] == "n-0009", "2跳联想可达")
 
         # 整理提示: 人为把新增数推到阈值
         data2 = load_tree(tmp)

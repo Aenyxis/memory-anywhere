@@ -119,6 +119,33 @@ def main(argv=None):
             chars += sum(len(n.get("title") or "") + len(n.get("summary") or "")
                          + len(",".join(n.get("refs") or [])) for _, n, _ in results)
     elapsed = time.perf_counter() - t0
+    # 霸榜回归门: 高热弱匹配不得压过强匹配; 近分节点 prev 折扣须换位, 碾压强匹配不被误杀
+    data["nodes"]["n-0001"]["score"] = 30
+    _r_hot, _ = T.search_compact(data, root, T.parse_query("docker layer prune"), n_core=3, n_extra=1)
+    _r_base, _ = T.search_compact(data, root, T.parse_query("docker cache"), n_core=3, n_extra=1)
+    _r_prev, _ = T.search_compact(data, root, T.parse_query("docker cache"), n_core=3, n_extra=1,
+                                  demote_ids=["n-0001", "n-0006"])
+    core_first = [n["id"] for kind, n, _d in _r_hot if kind == "核心"]
+    base_ids = [n["id"] for _k, n, _d in _r_base]
+    prev_ids = [n["id"] for _k, n, _d in _r_prev]
+    hot_ok = bool(core_first) and core_first[0] == "n-0006"
+    strong_ok = bool(base_ids) and base_ids[0] == "n-0001" and prev_ids[:1] == ["n-0001"]
+    _tie = T.make_empty_tree()
+    for _nid, _t, _kws, _s in (("n-0001", "Alpha cache prune", ["alpha", "cache"], "prune stale"),
+                                ("n-0002", "Alpha cache prune guide", ["alpha", "cache"], "prune stale guide"),
+                                ("n-0003", "Beta cache warm", ["beta", "cache"], "warm cache")):
+        _tie["nodes"][_nid] = dict(_tie["nodes"]["root"], id=_nid, parent="root", title=_t,
+                                   keywords=list(_kws), summary=_s, pin=False, score=0, assoc={})
+    _rb, _ = T.rank_candidates(_tie, root, ["alpha", "cache"])
+    _rp, _ = T.rank_candidates(_tie, root, ["alpha", "cache"], demote_ids=["n-0001"])
+    _rp2, _ = T.rank_candidates(_tie, root, ["alpha", "cache"], demote_ids=["n-0001", "n-0002"])
+    tie_ok = (_rb[0]["node"]["id"] == "n-0001" and _rp[0]["node"]["id"] == "n-0002"
+              and _rp2[0]["node"]["id"] == "n-0003")
+    prev_ok = strong_ok and tie_ok
+    if a.check and not (hot_ok and prev_ok):
+        print("[bench] FAIL: hot-dominance=%s prev-rotation=%s (hot=%s prev=%s)"
+              % (hot_ok, prev_ok, core_first, prev_ids))
+        return 1
     neg_fp = 0
     for q, forbidden in NEGATIVE_CASES:
         results, _weak = T.search_compact(data, root, T.parse_query(q), n_core=3, n_extra=1)
