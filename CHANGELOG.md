@@ -2,6 +2,14 @@
 
 All notable changes to **Memory Anywhere** are documented in this file.
 
+## v1.2.2 (2026-12-15) — Hard Broken-Ref Gate, Empty-Result Guidance & Unified Ranking
+
+### Correctness & ranking fixes
+- **Hard broken-ref gate**: `--check` now treats broken local refs on pinned/hot nodes (seen ≥10 or used ≥5) as RED failures instead of warnings, and `--check --strict` fails on any warning; `step.py`/`memory_step` writes warn on missing local refs at insert time.
+- **Empty-result guidance & truncation marker**: zero-result recalls list the nearest titles (by bag overlap, else hottest nodes) so users can re-query; summaries over 140 chars carry a `…[截断]` marker instead of silent truncation; the token-overlap fallback now requires ≥half the angle's tokens and one hit of length ≥4, so nonsense words no longer match via a single 2-gram in long text.
+- **Stats & body-cache refinements**: `--stats` counts batons on commit events only (first-query "missing" is expected, not drift), reads rotated archives, and labels the archive count; body fallback caches file texts by `(path, mtime, size)` for long-lived MCP processes; running against the default script-dir root with an empty tree prints a warning to pass `--root`.
+- **Unified ranking engine**: `step.py`, `tree.py query`, and `--explain-query` now share one scorer — `relevance × prior × novelty`, where relevance is raw match plus body hits propagated 2 hops along the association graph, prior bounds heat to `[1, 1.3]` (tie-breaker only, no more cross-level dominance by hot weak matches), and novelty discounts the previous step's shown nodes by `0.55`. The old five-factor diffusion, separate cold-pool formula, and additive heat bonus are removed; the extra slot takes the top remaining node, preferring a different trunk only when its score is within 60% of the best. Relay baton v3 carries the last shown node ids in the signed payload (v2 batons still verify via fallback salt); `search_compact`/`explain_compact` accept `demote_ids`.
+
 ## v1.2.1 (2026-12-14) — Decay Cap, No-Op Append Fix & Benchmark Coverage
 
 ### Refinements
@@ -10,10 +18,6 @@ All notable changes to **Memory Anywhere** are documented in this file.
 - **Matching & Windows UID consistency**: `_kw_match` enforces ASCII word boundaries on ≥4-char keyword substring matches (`build` no longer matches `rebuild` while keeping `build-cache`); `_with_root_uid` normalizes Windows path casing before hashing legacy roots.
 - **Benchmark coverage**: added Chinese/mixed-language recall cases and negative false-positive gates (`ai`/`build` vs `Email rebuild pipeline`) to `bench/run_bench.py`.
 - **CLI/MCP parity & events rotation**: `step.py` accepts `--query` as an alias of the positional query (parity with MCP `memory_step query=`); `events.jsonl` now rotates at 512 KB into at most 2 timestamped archives under `memory/` instead of growing unbounded. Version metadata is `1.2.1`.
-- **Hard broken-ref gate**: `--check` now treats broken local refs on pinned/hot nodes (seen ≥10 or used ≥5) as RED failures instead of warnings, and `--check --strict` fails on any warning; `step.py`/`memory_step` writes warn on missing local refs at insert time.
-- **Empty-result guidance & truncation marker**: zero-result recalls list the nearest titles (by bag overlap, else hottest nodes) so users can re-query; summaries over 140 chars carry a `…[截断]` marker instead of silent truncation; the token-overlap fallback now requires ≥half the angle's tokens and one hit of length ≥4, so nonsense words no longer match via a single 2-gram in long text.
-- **Stats & body-cache refinements**: `--stats` counts batons on commit events only (first-query "missing" is expected, not drift), reads rotated archives, and labels the archive count; body fallback caches file texts by `(path, mtime, size)` for long-lived MCP processes; running against the default script-dir root with an empty tree prints a warning to pass `--root`.
-- **Unified ranking engine**: `step.py`, `tree.py query`, and `--explain-query` now share one scorer — `relevance × prior × novelty`, where relevance is raw match plus body hits propagated 2 hops along the association graph, prior bounds heat to `[1, 1.3]` (tie-breaker only, no more cross-level dominance by hot weak matches), and novelty discounts the previous step's shown nodes by `0.55`. The old five-factor diffusion, separate cold-pool formula, and additive heat bonus are removed; the extra slot takes the top remaining node, preferring a different trunk only when its score is within 60% of the best. Relay baton v3 carries the last shown node ids in the signed payload (v2 batons still verify via fallback salt); `search_compact`/`explain_compact` accept `demote_ids`.
 
 ## v1.2.0 (2026-12-14) — Correctness Hardening, Time Validity & Diagnostics
 
