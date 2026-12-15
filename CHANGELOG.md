@@ -2,6 +2,18 @@
 
 All notable changes to **Memory Anywhere** are documented in this file.
 
+## v1.3.0 (2026-12-15) — Tree-Aware Retrieval, Multi-Word IDF & Hub Damping
+
+### New capabilities
+- **Tree-aware soft inheritance & leaf-first selection**: when a child node matches at least one query angle on its own, it inherits discounted ancestor hits (`0.5 × 0.7^depth`) for uncovered angles—allowing cold specific leaves to outrank max-heat parent hubs on multi-angle queries while broad parent overview queries still return the parent. Once a descendant wins a Core slot, its ancestors are folded out of Core/extra slots and surfaced as a compact `[Parent]` breadcrumb on the leaf line; `--explain-query` displays `inh=` scores.
+- **Multi-word lightweight BM25-IDF**: multi-angle queries on trees with `≥6` nodes apply smooth IDF weights clamped to `[0.7, 1.3]` so rare technical terms outweigh ubiquitous project names.
+- **Hub degree damping & hop-2 no-bounce**: `_propagate` damps high-degree hubs by `1/√max(1, deg/2)` and prevents hop-2 bounce-back to the immediate sender.
+- **Documentation**: added the Retrieval & Tree-Aware Association Engine section to `README.md` and `README.zh-CN.md`.
+
+### Correctness fixes
+- **CJK token-overlap fallback**: restored pure-Chinese token fallback by requiring `≥2` overlapping CJK bigrams covering `≥` half the angle (instead of ASCII `len >= 4`).
+- **Archived-node health check & localization**: `--check` now skips `valid_until` and broken-ref checks on `archived` nodes; English recall truncation markers are localized (`…[truncated; use memory_show/--show]`); `_decode_prev` matches non-4-digit legacy IDs against `nodes`.
+
 ## v1.2.2 (2026-12-15) — Hard Broken-Ref Gate, Empty-Result Guidance & Unified Ranking
 
 ### Correctness & ranking fixes

@@ -27,7 +27,7 @@ if SCRIPT_DIR not in sys.path:
 import step as S
 import tree as T
 
-SERVER_INFO = {"name": "memory-anywhere", "version": "1.2.2"}
+SERVER_INFO = {"name": "memory-anywhere", "version": "1.3.0"}
 DEFAULT_PROTOCOL = "2024-11-05"
 MODERN_PROTOCOL = "2026-07-28"
 SUPPORTED_VERSIONS = [MODERN_PROTOCOL]
