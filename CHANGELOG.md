@@ -2,6 +2,20 @@
 
 All notable changes to **Memory Anywhere** are documented in this file.
 
+## v1.3.1 (2026-12-15) — Retrieval Calibration, Selection Fixes & Query Prompt Hygiene
+
+### Fixes
+- **Ancestor-inheritance calibration**: inheritance now requires the node's own metadata to clear the Core threshold and cover at least half of the query angles; inherited scores are averaged over uncovered angles, capped at `0.5 ×` own score, and excluded from association-graph propagation. This prevents multi-angle queries from inflating a one-angle leaf over direct multi-angle matches and stops body-only/weak-fallback hits from unlocking full ancestor context.
+- **Consistent ancestor suppression**: `_select_core_rows` now computes folded ancestors from the final Core set (no longer truncated by the `n_core` early `break`), only folds Core-eligible ancestors, and is shared by `search_compact` and `tree.py query` so folded parents cannot leak into extra/association/cold slots.
+- **Raw core gate & IDF normalization**: Core eligibility uses the unweighted raw match score (`raw_ms`) while IDF weights only affect ordering; `_angle_idf_weights` normalizes over matched angles only so an unmatched angle no longer lowers other weights. `--explain-query` now prints per-angle IDF weights.
+- **Body fallback acronyms**: all-uppercase ASCII query angles (`CAN`, `PWM`, …) match local `refs` body text case-sensitively, avoiding false hits on English modal `can`; `build_graph` symmetrizes legacy one-way `assoc` edges.
+
+### Refinements
+- **Compact breadcrumbs**: `[Parent]` breadcrumbs are shown only when the parent is not itself among the returned results; titles are stripped and ellipsis-truncated at 16 chars instead of leaving trailing whitespace.
+- **Query guidance alignment**: server instructions, tool schema, `GLOBAL_PROMPT.md`, `README*`, `RULES.md`, `SKILL.md`, and DSH bundle docs now consistently recommend 2–3 concrete terms, no generic filler, and uppercase acronyms (`CAN`/`MCP`).
+- **Updated benchmarks**: refreshed `README.md` / `README.zh-CN.md` with current 120 / 1,000 / 3,000-node latency benchmarks and 118-node real-world 3+1 replay metrics (97.4% core recall, 6.1% max hub share, 0 eligible ancestor leaks).
+- **Regression coverage**: added self-check cases for coverage-gated inheritance, body-only non-inheritance, ancestor suppression beyond `n_core`, IDF core-gate stability, acronym body matching, plus benchmark cases for parent overview vs multi-angle leaf queries.
+
 ## v1.3.0 (2026-12-15) — Tree-Aware Retrieval, Multi-Word IDF & Hub Damping
 
 ### New capabilities

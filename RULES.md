@@ -9,7 +9,7 @@
 1. **Store pointers and 1–2 sentence takeaways, never raw logs**: Each node holds only `title` + `keywords` (auto-extracted 4–8 terms, or explicit `[k1,k2]` at the end of `-n`) + `summary` (1–2 sentences) + `refs`. Relative paths point under `work/`; external files must use absolute paths. Prefer `path` or `path#symbol` (e.g. `src/fan.c#sensor_debounce`) over line numbers (`:120-150`), which drift when code changes — both anchor forms are supported by body fallback and `--check`.
 2. **Reusable experience only (never task progress or raw logs)**: Store only **cross-client / cross-project reusable** knowledge: (1) root causes & pitfalls (symptom + cause + fix), (2) user preferences, habits & hard constraints, (3) recurring patterns, design trade-offs & decisions, (4) environment/config changes, and (5) reusable paths, commands, and interface contracts. Never record task progress, raw execution logs, or chitchat.
 3. **One self-bootstrapping stepper (`step.py` / `memory_step`) with stateless relay baton (`-b` / `baton`)**:
-   - Start / switch topic (recall only): `python step.py "topic risk_term"` (comma or space separated; issues a 3-segment `baton`);
+   - Start / switch topic (recall only): `python step.py "topic specific_term"` (2–3 concrete terms, avoid generic filler, keep acronyms uppercase; comma or space separated; issues a 3-segment `baton`);
    - Next stage (commit previous + recall next): `python step.py "next topic" -b "<baton>" -n "Title: takeaway" -r "path" -u "old_id"`;
    - Checkpoint only (omit query = commit only): `python step.py -b "<baton>" -n "..." -u "..."`;
    - Update existing topics with `-n "n-xxxx new takeaway"` (or `-n "n-xxxx 补充：..."` / `-n "n-xxxx +..."` to append); omit `-n` if there is nothing worth remembering;
@@ -44,5 +44,5 @@ python step.py --tidy move  <id> --to <parent>
 python step.py --tidy --apply   # Auto-backup, archive dormant leaves (>=30 rounds or >=30 days), decay & prune weak associations
 python step.py --tidy undo      # Instant rollback to latest backup
 python step.py --stats          # Event/recall/baton statistics
-python step.py --explain-query "topic risk_term"   # Explain scoring & selection
+python step.py --explain-query "topic specific_term"   # Explain scoring & selection
 ```

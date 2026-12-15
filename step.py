@@ -6,7 +6,7 @@
 数据 100% 兼容旧版 memory/tree.json、TREE.md、events.jsonl。
 
 唯一日常用法（4 个元素全可选，顺序随意）:
-  python step.py "话题词,风险词"                              # 开场/切题: 只搜下一步
+  python step.py "主题词,具体词"                              # 开场/切题: 只搜下一步
   python step.py "下个话题" -n "标题：1-2句结论" -r "路径" -u "旧id"  # 先记新坑再搜下一步
   python step.py "下个话题" -n "n-0004 更新后的结论"           # 先更新旧节点再搜下一步
   python step.py -n "标题：结论" -r "路径" -u "旧id"           # 省略查询词 = 仅写入落盘
@@ -853,6 +853,7 @@ def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent=
         if results:
             badge_zh = {"跨枝联想": "跨枝", "联想": "联想", "冷枝": "冷枝"}
             badge_en = {"跨枝联想": "Cross", "联想": "Assoc", "冷枝": "Cold"}
+            shown_ids = {n["id"] for _, n, _ in results}
             for kind, n, detail in results:
                 if kind == "核心":
                     badge = ""
@@ -861,7 +862,13 @@ def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent=
                 dt = (n.get("updated") or n.get("created") or "")[:10]
                 dt_s = (" " + dt) if dt else ""
                 par_id = n.get("parent") or ""
-                par_s = ("[%s] " % (nodes[par_id].get("title") or "")[:16]) if (par_id and par_id != root_id and par_id in nodes) else ""
+                par_s = ""
+                if par_id and par_id != root_id and par_id in nodes and par_id not in shown_ids:
+                    pt = (nodes[par_id].get("title") or "").strip()
+                    if pt:
+                        if len(pt) > 16:
+                            pt = pt[:15].rstrip() + "…"
+                        par_s = "[%s] " % pt
                 ref_s = ", ".join((n.get("refs") or [])[:2]) or "-"
                 _summ_raw = n.get("summary") or ""
                 _trunc = T.tr(lg, "…[截断，用 memory_show/--show 看全文]", "…[truncated; use memory_show/--show]")

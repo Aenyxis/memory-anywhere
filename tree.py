@@ -714,7 +714,9 @@ def build_graph(data, include_archived=False):
                 g[lk][nid] = max(g[lk].get(nid, 0.0), MANUAL_LINK_W)
         for other, w in (n.get("assoc") or {}).items():
             if ok(other) and other != nid:
-                g[nid][other] = max(g[nid].get(other, 0.0), float(w))
+                w = float(w)
+                g[nid][other] = max(g[nid].get(other, 0.0), w)
+                g[other][nid] = max(g[other].get(nid, 0.0), w)
     return g
 
 
@@ -972,7 +974,7 @@ def _has_angle(text, ang):
         return False
     if _RE_CJK.search(ang):
         return ang in text
-    return re.search(r"(?<![a-z0-9_])" + re.escape(ang) + r"(?![a-z0-9_])", text) is not None
+    return re.search(r"(?<![A-Za-z0-9_])" + re.escape(ang) + r"(?![A-Za-z0-9_])", text) is not None
 
 
 def _count_angle(text, ang):
@@ -980,7 +982,7 @@ def _count_angle(text, ang):
         return 0
     if _RE_CJK.search(ang):
         return text.count(ang)
-    return len(re.findall(r"(?<![a-z0-9_])" + re.escape(ang) + r"(?![a-z0-9_])", text))
+    return len(re.findall(r"(?<![A-Za-z0-9_])" + re.escape(ang) + r"(?![A-Za-z0-9_])", text))
 
 
 def _kw_match(ang, k):
@@ -1085,7 +1087,7 @@ def _body_text(full):
         return _BODY_CACHE[key]
     try:
         with io.open(full, "r", encoding="utf-8", errors="replace") as f:
-            text = f.read().lower()
+            text = f.read()
     except OSError:
         return ""
     if len(_BODY_CACHE) >= _BODY_CACHE_MAX:
@@ -1095,9 +1097,14 @@ def _body_text(full):
 
 
 def body_hits(root, cand_nodes, angles):
-    """正文兜底: 扫描节点 refs 指向的本地文件, 只返回 {节点id: (分数, 命中角度)}, 永不返回正文。"""
-    angles = [a.lower() for a in angles if len(a.strip()) >= 2]
-    if not angles:
+    """正文兜底: 扫描节点 refs 指向的本地文件, 只返回 {节点id: (分数, 命中角度)}, 永不返回正文。
+    纯大写 ASCII 缩写(如 CAN/PWM)按原大小写匹配, 避免 CAN 撞上英文情态动词 can；其余角度不区分大小写。"""
+    raw_angles = []
+    for a in angles:
+        s = a.strip()
+        if len(s) >= 2 and all(x.lower() != s.lower() for x in raw_angles):
+            raw_angles.append(s)
+    if not raw_angles:
         return {}
     out = {}
     for n in cand_nodes:
@@ -1107,12 +1114,19 @@ def body_hits(root, cand_nodes, angles):
             if not full:
                 continue
             text = _body_text(full)
-            for ang in angles:
-                c = _count_angle(text, ang)
+            low_text = None
+            for ang in raw_angles:
+                if ang.isascii() and ang.isupper():
+                    c = _count_angle(text, ang)
+                else:
+                    if low_text is None:
+                        low_text = text.lower()
+                    c = _count_angle(low_text, ang.lower())
                 if c:
                     sc += min(3.0, 1.5 + 0.3 * c)
-                    if ang not in hit:
-                        hit.append(ang)
+                    ang_low = ang.lower()
+                    if ang_low not in hit:
+                        hit.append(ang_low)
         if sc > 0:
             out[n["id"]] = (sc, hit)
     return out
@@ -1155,45 +1169,64 @@ def _propagate(data, ms_map, alpha=PROP_ALPHA, hops=PROP_HOPS):
 
 
 def _angle_idf_weights(per, n_angles, n_docs):
-    """多词查询轻量 BM25-IDF 权重: 稀缺术语权重 > 泛词, 归一化后钳位到 [0.7, 1.3]; 单词或极小树保持 1.0。"""
+    """多词查询轻量 BM25-IDF 权重: 稀缺术语权重 > 泛词, 归一化后钳位到 [0.7, 1.3]; 单词或极小树保持 1.0。
+    归一化均值只统计有命中的角度(df>0), 完全未命中的角度不拖低其他角度权重。"""
     if n_angles < 2 or n_docs < 6:
         return [1.0] * n_angles
-    raw = []
+    raw, dfs = [], []
     for i in range(n_angles):
         df = sum(1 for v in per.values() if v[i] > 0.0)
+        dfs.append(df)
         raw.append(math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)))
-    mean_r = sum(raw) / float(n_angles)
+    active = [raw[i] for i in range(n_angles) if dfs[i] > 0]
+    if not active:
+        return [1.0] * n_angles
+    mean_r = sum(active) / float(len(active))
     if mean_r <= 1e-9:
         return [1.0] * n_angles
-    return [max(0.7, min(1.3, x / mean_r)) for x in raw]
+    return [max(0.7, min(1.3, raw[i] / mean_r)) if dfs[i] > 0 else 1.0 for i in range(n_angles)]
 
 
-def rank_candidates(data, root, angles, demote_ids=()):
-    """统一评分引擎: relevance(IDF匹配+祖先软继承+正文+度数阻尼传播) × prior(有界热度) × novelty(短期折扣)。
-    返回按 final 分降序的 dict 列表(ms/inherit/relevance/prior/novelty/final/tag/per_angle/body)。"""
+def _rank_rows(data, root, angles, demote_ids=()):
+    """统一评分引擎内部实现: 返回 (rows, weak_angles, idf_w)。"""
     nodes = data.get("nodes", {})
     root_id = data.get("root", "root")
     candidates = [n for nid, n in nodes.items() if nid != root_id and n.get("status") != "archived"]
     if not candidates or not angles:
-        return [], list(angles or [])
+        return [], list(angles or []), []
     per = _score_candidates(candidates, angles)
     weak_angles = [ang for i, ang in enumerate(angles) if max(v[i] for v in per.values()) < STRONG_HIT]
     body = body_hits(root, candidates, weak_angles) if weak_angles else {}
     idf_w = _angle_idf_weights(per, len(angles), len(candidates))
     w_per = {nid: [sc * idf_w[i] for i, sc in enumerate(scores)] for nid, scores in per.items()}
-    ms_map = {}
+    own_map = {}
     inh_map = {}
+    raw_ms_map = {}
+    n_angles = len(angles)
     for n in candidates:
         nid = n["id"]
-        own_ms = sum(w_per[nid]) + (body[nid][0] if nid in body else 0.0)
+        body_sc = body[nid][0] if nid in body else 0.0
+        raw_meta = sum(per[nid])
+        own_meta = sum(w_per[nid])
+        own_ms = own_meta + body_sc
+        own_map[nid] = own_ms
+        raw_ms_map[nid] = raw_meta + body_sc
+        meta_angles = {i for i, sc in enumerate(per[nid]) if sc > 0.0}
+        body_angles_set = set()
+        if nid in body:
+            hit_lower = {str(a).lower() for a in body[nid][1]}
+            body_angles_set = {i for i, ang in enumerate(angles) if ang.lower() in hit_lower}
+        covered = meta_angles | body_angles_set
         inh = 0.0
-        # 树形上下文软继承: 仅当子节点自身命中至少一个角度时, 继承祖先命中的未覆盖角度(保证查父总览不被未命中叶子抢位)
-        if own_ms > 0.0:
+        # 树形上下文软继承: 仅当子节点元数据自身达标且覆盖至少一半查询角度时,
+        # 才继承祖先未覆盖角度; 继承取未覆盖角度均值并封顶 0.5×自身分,
+        # 防止多角度查询下继承分随角度数线性放大、压过直接命中，也避免纯正文/弱兜底解锁继承。
+        if meta_angles and raw_meta >= CORE_MIN and len(covered) * 2 >= n_angles:
             ancs = [a for a in ancestors(data, nid) if a in w_per]
-            if ancs:
-                for i in range(len(angles)):
-                    if w_per[nid][i] > 0.0:
-                        continue
+            uncovered = [i for i in range(n_angles) if i not in covered]
+            if ancs and uncovered:
+                inh_sum = 0.0
+                for i in uncovered:
                     best_a = 0.0
                     for dep, aid in enumerate(ancs):
                         av = w_per[aid][i]
@@ -1201,16 +1234,20 @@ def rank_candidates(data, root, angles, demote_ids=()):
                             cand_v = ANCESTOR_INHERIT * (ANCESTOR_DECAY ** dep) * av
                             if cand_v > best_a:
                                 best_a = cand_v
-                    inh += best_a
+                    inh_sum += best_a
+                inh = inh_sum / float(len(uncovered))
+                inh = min(inh, ANCESTOR_INHERIT * own_ms)
         inh_map[nid] = inh
-        ms_map[nid] = own_ms + inh
-    rel_map, why = _propagate(data, ms_map)
+    # 仅直接匹配分参与联想图传播: 继承分只用于本节点自身排序, 不再沿图二次放大 hub
+    rel_map, why = _propagate(data, own_map)
     demote = set(demote_ids or ())
     rows = []
     for n in candidates:
         nid = n["id"]
-        ms = ms_map[nid]
-        rel = rel_map.get(nid, 0.0)
+        inh = inh_map[nid]
+        ms = own_map[nid] + inh
+        raw_ms = raw_ms_map[nid]
+        rel = rel_map.get(nid, 0.0) + inh
         if ms <= 0 and rel <= 0:
             continue
         prior = 1.0 + PRIOR_MAX * min(int(n.get("score", 0)), 20) / 20.0
@@ -1218,40 +1255,56 @@ def rank_candidates(data, root, angles, demote_ids=()):
         tag = ""
         if nid in body:
             tag = "正文:%s" % "/".join(body[nid][1])
-        if nid in why and ms < CORE_MIN:
+        if nid in why and raw_ms < CORE_MIN:
             tag = ("+" + why[nid]) if tag else why[nid]
         rows.append({
-            "node": n, "ms": ms, "inherit": inh_map[nid], "per_angle": w_per[nid],
+            "node": n, "ms": ms, "raw_ms": raw_ms, "inherit": inh, "per_angle": w_per[nid],
             "body": body[nid][0] if nid in body else 0.0,
             "body_angles": body[nid][1] if nid in body else [],
             "relevance": rel, "prior": prior, "novelty": novelty,
             "final": rel * prior * novelty, "tag": tag,
         })
     rows.sort(key=lambda x: (-x["final"], -x["ms"], x["node"]["id"]))
+    return rows, weak_angles, idf_w
+
+
+def rank_candidates(data, root, angles, demote_ids=()):
+    """统一评分引擎: relevance(IDF匹配+祖先软继承+正文+度数阻尼传播) × prior(有界热度) × novelty(短期折扣)。
+    返回按 final 分降序的 dict 列表(ms/raw_ms/inherit/relevance/prior/novelty/final/tag/per_angle/body)。"""
+    rows, weak_angles, _idf = _rank_rows(data, root, angles, demote_ids=demote_ids)
     return rows, weak_angles
 
 
-def search_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=()):
-    """统一引擎检索(供 step.py 用): 核心 = 原始匹配达标的前 n_core(子胜父让位: 已有更末端后代入选则跳过其祖先);
-    补充位 = 同一排序最高分未入选者, 若有分数接近(≥60%)的他枝节点则优先他枝保多样性。
-    返回 (results, weak_flag), results = [(tag, node, detail)]。"""
-    rows, _weak = rank_candidates(data, root, angles, demote_ids=demote_ids)
-    if not rows:
-        return [], True
+def _select_core_rows(data, rows, n_core):
+    """核心选位: raw_ms 达标(CORE_MIN 按未经 IDF 缩放的原始匹配判定)前 n_core,
+    子胜父让位: 已有更末端后代入选则跳过其祖先; 返回 (core_rows, suppressed_ids)。
+    被折叠祖先按核心最终集合统一计算, 不受选满 n_core 后提前 break 影响。"""
     core_rows = []
     picked_ancestors = set()
-    suppressed_ids = set()
     for r in rows:
-        if r["ms"] < CORE_MIN:
+        if r["raw_ms"] < CORE_MIN:
             continue
         nid = r["node"]["id"]
         if nid in picked_ancestors:
-            suppressed_ids.add(nid)
             continue
         core_rows.append(r)
         picked_ancestors.update(ancestors(data, nid))
         if len(core_rows) >= n_core:
             break
+    core_ids = {r["node"]["id"] for r in core_rows}
+    eligible_ids = {r["node"]["id"] for r in rows if r["raw_ms"] >= CORE_MIN}
+    suppressed = set()
+    for r in core_rows:
+        suppressed.update(a for a in ancestors(data, r["node"]["id"]) if a in eligible_ids)
+    suppressed -= core_ids
+    return core_rows, suppressed
+
+
+def _pick_results(data, rows, n_core=3, n_extra=1):
+    """从已排序 rows 选出核心 + 补充位, 返回 (results, weak_flag)。"""
+    if not rows:
+        return [], True
+    core_rows, suppressed_ids = _select_core_rows(data, rows, n_core)
     picked = [("核心", r["node"], r["tag"]) for r in core_rows]
     picked_ids = {r["node"]["id"] for r in core_rows} | suppressed_ids
     if n_extra > 0:
@@ -1271,15 +1324,23 @@ def search_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=()):
         if extra is not None:
             en = extra["node"]
             cross = bool(core_branches) and top_branch(data, en["id"]) not in core_branches
-            kind = "跨枝联想" if cross else ("联想" if extra["ms"] < CORE_MIN else "冷枝")
+            kind = "跨枝联想" if cross else ("联想" if extra["raw_ms"] < CORE_MIN else "冷枝")
             picked.append((kind, en, extra["tag"]))
     return picked, (not core_rows)
 
 
+def search_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=()):
+    """统一引擎检索(供 step.py 用): 核心 = 原始匹配达标的前 n_core(子胜父让位: 已有更末端后代入选则跳过其祖先);
+    补充位 = 同一排序最高分未入选者, 若有分数接近(≥60%)的他枝节点则优先他枝保多样性。
+    返回 (results, weak_flag), results = [(tag, node, detail)]。"""
+    rows, _weak = rank_candidates(data, root, angles, demote_ids=demote_ids)
+    return _pick_results(data, rows, n_core=n_core, n_extra=n_extra)
+
+
 def explain_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=()):
-    """Explain recall scoring: per-angle scores, ancestor inheritance, body fallback,
+    """Explain recall scoring: per-angle scores, ancestor inheritance, IDF weights, body fallback,
     unified relevance/prior/novelty factors and final selection."""
-    ranked, weak_angles = rank_candidates(data, root, angles, demote_ids=demote_ids)
+    ranked, weak_angles, idf_w = _rank_rows(data, root, angles, demote_ids=demote_ids)
     rows = [{
         "id": r["node"]["id"],
         "title": r["node"].get("title", ""),
@@ -1292,8 +1353,9 @@ def explain_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=()):
         "novelty": r["novelty"],
         "total": r["final"],
     } for r in ranked]
-    results, weak = search_compact(data, root, angles, n_core=n_core, n_extra=n_extra, demote_ids=demote_ids)
-    return {"angles": angles, "weak_angles": weak_angles, "rows": rows, "results": results, "weak": weak}
+    results, weak = _pick_results(data, ranked, n_core=n_core, n_extra=n_extra)
+    return {"angles": angles, "weak_angles": weak_angles, "idf": idf_w,
+            "rows": rows, "results": results, "weak": weak}
 
 
 def cmd_explain(a):
@@ -1307,6 +1369,8 @@ def cmd_explain(a):
     print(tr(lg, "== 查询解释: %s ==", "== Query Explain: %s ==") % " / ".join(angles))
     print(tr(lg, "弱角度(触发正文兜底): %s", "Weak angles (body fallback): %s") % (
         ", ".join(ex["weak_angles"]) or "-"))
+    if ex.get("idf"):
+        print(tr(lg, "IDF角度权重: %s", "IDF weights: %s") % "/".join("%.2f" % x for x in ex["idf"]))
     for row in ex["rows"][:12]:
         inh_s = (" inh=%.2f" % row["inherit"]) if row.get("inherit", 0.0) > 0 else ""
         print(tr(lg,
@@ -1368,8 +1432,8 @@ def cmd_query(a):
 
     # 统一评分: relevance × prior × novelty(本命令无会话上下文, novelty=1)
     ranked, _weak = rank_candidates(data, a.root, angles)
-    by_id = {r["node"]["id"]: r for r in ranked}
-    core = [(r["final"], r["ms"], r["node"], r["tag"]) for r in ranked if r["ms"] >= CORE_MIN][: n_core]
+    core_rows, suppressed_ids = _select_core_rows(data, ranked, n_core)
+    core = [(r["final"], r["ms"], r["node"], r["tag"]) for r in core_rows]
     core_ids = {x[2]["id"] for x in core}
     core_branches = {top_branch(data, nid) for nid in core_ids}
 
@@ -1379,14 +1443,14 @@ def cmd_query(a):
         if len(cross) >= n_cross:
             break
         nid = r["node"]["id"]
-        if nid in core_ids or r["ms"] >= CORE_MIN:
+        if nid in core_ids or nid in suppressed_ids or r["raw_ms"] >= CORE_MIN:
             continue
         kind = "跨枝联想" if (core_branches and top_branch(data, nid) not in core_branches) else "联想"
         cross.append((r["final"], ("%s %s" % (kind, r["tag"])).strip(), r["node"]))
-    used_ids = core_ids | {n["id"] for _, _, n in cross}
+    used_ids = core_ids | suppressed_ids | {n["id"] for _, _, n in cross}
 
     # 3. 冷枝: 相关但冷(同一排序的弱匹配尾部) + 随机灵感(含已归档)
-    rel_pool = [r for r in ranked if r["node"]["id"] not in used_ids and r["ms"] < CORE_MIN]
+    rel_pool = [r for r in ranked if r["node"]["id"] not in used_ids and r["raw_ms"] < CORE_MIN]
     n_rel = n_cold - 1 if n_cold >= 2 else n_cold
     cold = [(r["node"], "相关但冷") for r in rel_pool[:n_rel]]
     taken = used_ids | {n["id"] for n, _ in cold}
@@ -1857,6 +1921,74 @@ def self_check():
         chk(leaf_ids == ["n-0011"], "树形软继承冷叶胜高热父且父让位")
         r_par, _ = search_compact(d_hier, tmp, ["TMCU2.5"], n_core=3, n_extra=1)
         chk([n["id"] for _, n, _ in r_par] == ["n-0010"], "纯查父主题返回总览")
+        # 继承标定: 覆盖不足一半不继承; 多角度继承取均值并封顶 0.5×自身分
+        d_cal = make_empty_tree()
+        d_cal["nodes"]["n-0020"] = dict(d_cal["nodes"]["root"], id="n-0020", parent="root",
+                                        title="Parent Alpha Gamma Delta", keywords=["alpha", "gamma", "delta"],
+                                        summary="", pin=False, score=0, assoc={})
+        d_cal["nodes"]["n-0021"] = dict(d_cal["nodes"]["root"], id="n-0021", parent="n-0020",
+                                        title="Leaf Beta", keywords=["beta"], summary="", pin=False, score=0, assoc={})
+        d_cal["nodes"]["n-0022"] = dict(d_cal["nodes"]["root"], id="n-0022", parent="n-0020",
+                                        title="Sibling Alpha Gamma", keywords=["alpha", "gamma"],
+                                        summary="", pin=False, score=0, assoc={})
+        r_cal, _ = rank_candidates(d_cal, tmp, ["alpha", "beta", "gamma", "delta"])
+        byid_cal = {r["node"]["id"]: r for r in r_cal}
+        chk(byid_cal["n-0021"]["inherit"] == 0.0, "覆盖不足一半不继承")
+        chk(byid_cal["n-0022"]["final"] > byid_cal["n-0021"]["final"], "覆盖不足叶子不压过双角度命中")
+        own22 = byid_cal["n-0022"]["ms"] - byid_cal["n-0022"]["inherit"]
+        chk(byid_cal["n-0022"]["inherit"] <= 0.5 * own22 + 1e-9 and byid_cal["n-0022"]["inherit"] > 0,
+            "继承取未覆盖均值且封顶0.5×自身分")
+        # 纯正文命中不解锁继承
+        with io.open(os.path.join(tmp, "work", "probe_body.txt"), "w", encoding="utf-8") as f:
+            f.write("specialtoken appears in body")
+        d_body = make_empty_tree()
+        d_body["nodes"]["n-0030"] = dict(d_body["nodes"]["root"], id="n-0030", parent="root",
+                                         title="Parent Alpha Beta Gamma", keywords=["alpha", "beta", "gamma"],
+                                         summary="", pin=False, score=0, assoc={})
+        d_body["nodes"]["n-0031"] = dict(d_body["nodes"]["root"], id="n-0031", parent="n-0030",
+                                         title="Child body node", keywords=[], summary="no keywords here",
+                                         refs=["work/probe_body.txt"], pin=False, score=0, assoc={})
+        r_body, _ = rank_candidates(d_body, tmp, ["specialtoken", "alpha", "beta", "gamma"])
+        byid_body = {r["node"]["id"]: r for r in r_body}
+        chk(byid_body["n-0031"]["body"] > 0 and byid_body["n-0031"]["inherit"] == 0.0, "纯正文命中不解锁继承")
+        # 祖先让位覆盖补充位(不被 n_core 提前 break 截断)
+        d_sup = make_empty_tree()
+        d_sup["nodes"]["n-0040"] = dict(d_sup["nodes"]["root"], id="n-0040", parent="root",
+                                        title="X topic detail", keywords=["topic", "detail"], summary="",
+                                        pin=False, score=0, assoc={})
+        d_sup["nodes"]["n-0041"] = dict(d_sup["nodes"]["root"], id="n-0041", parent="root",
+                                        title="Y topic detail", keywords=["topic", "detail"], summary="",
+                                        pin=False, score=0, assoc={})
+        d_sup["nodes"]["n-0042"] = dict(d_sup["nodes"]["root"], id="n-0042", parent="root",
+                                        title="P topic", keywords=["topic"], summary="", pin=False, score=0, assoc={})
+        d_sup["nodes"]["n-0043"] = dict(d_sup["nodes"]["root"], id="n-0043", parent="n-0042",
+                                        title="C detail", keywords=["detail"], summary="", pin=False, score=0, assoc={})
+        r_sup, _ = search_compact(d_sup, tmp, ["topic", "detail"], n_core=3, n_extra=1)
+        chk([n["id"] for _, n, _ in r_sup] == ["n-0040", "n-0041", "n-0043"], "祖先让位覆盖补充位")
+        # IDF 权重不影响核心门槛(raw_ms 判定), 未命中角度不拖低其他角度权重
+        d_idf = make_empty_tree()
+        d_idf["nodes"]["n-0050"] = dict(d_idf["nodes"]["root"], id="n-0050", parent="root",
+                                        title="Common holder", keywords=["foo"], summary="mentions build here",
+                                        pin=False, score=0, assoc={})
+        for i in range(1, 6):
+            d_idf["nodes"]["n-005%d" % i] = dict(d_idf["nodes"]["root"], id="n-005%d" % i, parent="root",
+                                                 title="Unrelated %d" % i, keywords=["x%d" % i], summary="",
+                                                 pin=False, score=0, assoc={})
+        r_idf, _ = search_compact(d_idf, tmp, ["build", "zzzrare"], n_core=3, n_extra=1)
+        chk(r_idf and r_idf[0][0] == "核心" and r_idf[0][1]["id"] == "n-0050", "IDF不把摘要直接命中踢出核心")
+        idf_cands = [n for nid, n in d_idf["nodes"].items() if nid != d_idf["root"]]
+        per_idf = _score_candidates(idf_cands, ["build", "zzzrare"])
+        w_idf = _angle_idf_weights(per_idf, 2, len(idf_cands))
+        chk(abs(w_idf[0] - 1.0) < 1e-9, "未命中角度不拉低其他IDF权重")
+        # 正文大写缩写按大小写匹配, 不让 CAN 命中英文情态动词 can
+        with io.open(os.path.join(tmp, "work", "can.txt"), "w", encoding="utf-8") as f:
+            f.write("we can do it only; no acronym here")
+        d_can_node = {"id": "n-0060", "refs": ["work/can.txt"]}
+        chk(body_hits(tmp, [d_can_node], ["CAN"]) == {}, "正文大写缩写不误命中英文情态词")
+        with io.open(os.path.join(tmp, "work", "can.txt"), "a", encoding="utf-8") as f:
+            f.write("\nCAN bus fault")
+        bh_can = body_hits(tmp, [d_can_node], ["CAN"])
+        chk(abs(bh_can.get("n-0060", (0.0, []))[0] - 1.8) < 1e-9, "正文大写缩写按原大小写命中")
 
         # 整理提示: 人为把新增数推到阈值
         data2 = load_tree(tmp)

@@ -110,7 +110,7 @@ python step.py --root ~/.memory-anywhere --check            # Read-only integrit
 python step.py --root ~/.memory-anywhere --archive n-0012   # Deprecate a wrong or obsolete node in one step
 python step.py --root ~/.memory-anywhere --print-config     # Print ready-to-paste MCP configs for this machine
 python step.py --root ~/.memory-anywhere --stats            # Event/recall/baton statistics
-python step.py --root ~/.memory-anywhere --explain-query "topic risk_term"  # Explain scoring & selection
+python step.py --root ~/.memory-anywhere --explain-query "topic specific_term"  # Explain scoring & selection
 python step.py --root ~/.memory-anywhere --tidy             # Read-only maintenance report
 python step.py --root ~/.memory-anywhere --tidy --apply     # Backup, archive dormant leaves, prune weak edges
 python step.py --root ~/.memory-anywhere --tidy undo        # Roll back to latest backup
@@ -213,7 +213,7 @@ Append the 5-rule block from [GLOBAL_PROMPT.md](GLOBAL_PROMPT.md) to your client
 
 ```mermaid
 flowchart TD
-    Start(["Start / New Window"]) --> Recall["1. Recall Only<br/>query='topic risk_keywords'"]
+    Start(["Start / New Window"]) --> Recall["1. Recall Only<br/>query='topic specific_term'"]
     Recall --> Work["Execute Task"]
     Work --> Next{"Turn outcome?"}
 
@@ -286,22 +286,22 @@ When a long session gets crowded mid-task and you want to hand off cleanly witho
 final(u) = relevance(u) × prior(u) × novelty(u)
 ```
 
-1. **Fielded Lexical Match + Lightweight IDF + Body Fallback**: Queries split into angles and score each node across `title` (`+4.0`), `keywords` (`+3.5` exact / `+2.0` boundary-safe substring), `summary` (`+2.0`), and a gated token-overlap fallback (ASCII word boundaries prevent `AI` ⊂ `Email` or `build` ⊂ `rebuild`; CJK requires ≥2 overlapping bigrams covering ≥half the angle). Multi-word queries on trees with `≥6` nodes apply smooth BM25-style IDF weights clamped to `[0.7, 1.3]` so rare technical terms outweigh ubiquitous project names. Only when an angle's best metadata hit is `<3.0` does the engine scan local `refs` files (cached by `(path, mtime, size)`), adding a pointer score without ever dumping raw file text into the prompt.
-2. **Tree-Aware Soft Inheritance & Leaf-First Selection**: The tree acts as an implicit taxonomy without fragile hard pruning. When a leaf node matches at least one query angle on its own, it inherits discounted scores (`0.5 × 0.7^depth`) from its ancestors for any remaining unmatched angles—allowing a cold specific leaf (e.g. `TMCU2.5 > CAN 500ms`) to outrank a max-heat project hub on `"TMCU2.5 CAN"`, while a broad `"TMCU2.5"` overview query still returns the parent. Once a descendant wins a Core slot, its ancestors are folded out of the Core/extra slots and surfaced as a compact `[Parent]` breadcrumb on the leaf line.
+1. **Fielded Lexical Match + Lightweight IDF + Body Fallback**: Queries split into angles and score each node across `title` (`+4.0`), `keywords` (`+3.5` exact / `+2.0` boundary-safe substring), `summary` (`+2.0`), and a gated token-overlap fallback (ASCII word boundaries prevent `AI` ⊂ `Email` or `build` ⊂ `rebuild`; CJK requires ≥2 overlapping bigrams covering ≥half the angle). Multi-word queries on trees with `≥6` nodes apply smooth BM25-style IDF weights clamped to `[0.7, 1.3]` (normalized over matched angles only, so unmatched angles never drag down other weights) so rare technical terms outweigh ubiquitous project names; Core eligibility still gates on the raw, unweighted match score. Only when an angle's best metadata hit is `<3.0` does the engine scan local `refs` files (cached by `(path, mtime, size)`), adding a pointer score without ever dumping raw file text into the prompt; all-uppercase ASCII acronyms such as `CAN`/`PWM` match case-sensitively in body files.
+2. **Tree-Aware Soft Inheritance & Leaf-First Selection**: The tree acts as an implicit taxonomy without fragile hard pruning. A node inherits discounted ancestor scores (`0.5 × 0.7^depth`) only when its own metadata clears the Core threshold and it covers at least half the query angles; inheritance averages over uncovered angles, is capped at `0.5 ×` its own score, and does not re-propagate along the association graph. This lets a cold specific leaf (e.g. `TMCU2.5 > CAN 500ms`) outrank a max-heat project hub on `"TMCU2.5 CAN"` while preventing multi-angle inflation, body-only unlocking, and broad `"TMCU2.5"` queries still returning the parent. Once a descendant wins a Core slot, its core-eligible ancestors are folded out of the Core/extra slots; a cleanly truncated `[Parent]` breadcrumb is shown only when the parent is not itself among the results.
 3. **Degree-Damped 2-Hop Association Graph**: Cross-branch auto-links (`+0.75`), same-turn co-use edges (`+1/(n-1)`), and manual links (`3.0`) form an undirected graph. Relevance propagates up to 2 hops with `0.35 × (1/√max(1, deg/2)) × w/(w+2)`—damping high-degree hubs and blocking hop-2 bounce-back to the sender—so strongly associated notes can surface even with zero literal keyword overlap.
-4. **Bounded Prior, Baton Novelty & Slot Selection**: Heat acts only as a bounded tie-breaker (`prior ∈ [1.0, 1.3]`, never overriding stronger matches). Relay baton v3 carries the previous turn's shown node IDs and applies a `0.55` soft novelty discount so near-ties rotate across consecutive turns while dominant matches stay on top. Compact recall returns **3 Core + 1 Extra** (preferring a different top-level branch when within 60% of the top remaining score), and zero-hit queries list the nearest titles for quick query refinement. Inspect any query's exact breakdown anytime via `python step.py --explain-query "..."`.
+4. **Bounded Prior, Baton Novelty & Slot Selection**: Heat acts only as a bounded tie-breaker (`prior ∈ [1.0, 1.3]`, never overriding stronger matches). Relay baton v3 carries the previous turn's shown node IDs and applies a `0.55` soft novelty discount so near-ties rotate across consecutive turns while dominant matches stay on top. Compact recall returns **3 Core + 1 Extra** (preferring a different top-level branch when within 60% of the top remaining score), and zero-hit queries list the nearest titles for quick query refinement. Inspect any query's exact breakdown (including IDF weights and `inh=` scores) anytime via `python step.py --explain-query "..."`.
 
 ---
 
 ## Performance Benchmarks
 
-Measured on pure Python 3.12 stdlib (Windows, single JSON store, no extensions):
+Measured on pure Python 3.12.10 stdlib (Windows, single JSON store, no extensions, current **3 Core + 1 Extra** engine with IDF, ancestor soft inheritance & hub degree damping):
 
 | Tree Size | `tree.json` | `load` | `search` | Combined `step` (commit + query) | `tidy` (exact dup + full analysis) |
 |---:|---:|---:|---:|---:|---:|
-| 120 nodes | 95 KB | 8 ms | 2.6 ms | 18 ms | 12 ms |
-| 1,000 nodes | 784 KB | 16 ms | 24 ms | 133 ms | ~45 ms |
-| 3,000 nodes | 2.3 MB | 27 ms | 65 ms | 315 ms | ~117 ms |
+| 120 nodes | 86 KB | 1.4 ms | 3.0 ms | 20.9 ms | 2.3 ms |
+| 1,000 nodes | 715 KB | 7.3 ms | 26.4 ms | 88.3 ms | 17.8 ms |
+| 3,000 nodes | 2.09 MB | 20.7 ms | 83.2 ms | 270.4 ms | 62.3 ms |
 
 > `tidy.py` uses an exact prefix-filtered inverted index for Jaccard duplicate detection (mathematically identical to full pairwise scan, ~14–100× faster at 500–3,000 nodes).
 
@@ -309,17 +309,20 @@ Measured on pure Python 3.12 stdlib (Windows, single JSON store, no extensions):
 
 ### Real-World Recall & Association Metrics
 
-Measured on a multi-project engineering tree (**118 active nodes, 10 top branches, 325 rounds, 649 events, 115 queries**):
+Measured on a multi-project engineering tree (**118 active nodes, 10 top branches, 325 rounds, 649 events, 115 historical queries**, compact **3 Core + 1 Extra** mode):
 
 | Metric | Result |
 |---|---:|
-| Core recall (≥1 core hit) | **99.1%** (114 / 115) |
-| Average query latency (incl. local `refs` body fallback) | **17.2 ms** |
-| Average recall output size | **~719 chars (~200–400 tokens)** |
-| Direct query relevance in Slot-3 associations | **77.1%** (81 / 105) |
-| Distinct nodes surfaced in Slot 3 (anti-echo-chamber diversity) | **53** |
-| Single-hub max share in Slot 3 | **9.6%** (11 / 115) |
-| Slot-3 breakdown (assoc / cross-branch / cold salvage) | **63 / 42 / 10** (incl. 4 two-hop recalls) |
+| Core recall (≥1 core hit) | **97.4%** (112 / 115) |
+| Average query latency (incl. local `refs` body fallback) | **13.7 ms** (13.5 ms warm cache) |
+| Average recall output size (3 Core + 1 Extra) | **~1,049 chars (~350–550 tokens)** |
+| Direct query relevance in Extra slot | **73.8%** (79 / 107) |
+| Distinct nodes surfaced in Extra slot (anti-echo-chamber diversity) | **54** |
+| Single-hub max share in Extra slot (with hub degree damping) | **6.1%** (7 / 115) |
+| Extra-slot breakdown (assoc / cross-branch / cold salvage) | **15 / 56 / 36** (incl. 2 two-hop recalls) |
+| Core-eligible ancestor leak into Extra slot | **0** (down from 13 before selection calibration) |
+| Clean 2–3 term domain queries (spot-check on same 118-node tree) | **100.0%** Top-1 (10 / 10) |
+| Deterministic regression gate (`bench/run_bench.py --check`) | **100.0%** core hit, **MRR 1.000**, **0** false positives (0.25 ms/query) |
 
 ---
 

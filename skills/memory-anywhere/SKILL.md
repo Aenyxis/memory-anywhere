@@ -16,7 +16,7 @@ description: >-
 
 ```bash
 # 1. Start / switch topic (recall only: <=3 core + 1 cross-branch/cold)
-python "<MEMORY_ANYWHERE_DIR>/step.py" "topic risk_keyword"
+python "<MEMORY_ANYWHERE_DIR>/step.py" "topic specific_term"
 
 # 2. Next stage (commit previous + recall next in 1 atomic step; pass back -b baton)
 python "<MEMORY_ANYWHERE_DIR>/step.py" "next topic" -b "<baton>" -n "Title: 1-2 sentence takeaway" -r "/abs/path/or/work/file.md" -u "old_id"
@@ -40,7 +40,7 @@ python "<MEMORY_ANYWHERE_DIR>/step.py" --check
 python "<MEMORY_ANYWHERE_DIR>/step.py" --archive n-0012
 python "<MEMORY_ANYWHERE_DIR>/step.py" --print-config
 python "<MEMORY_ANYWHERE_DIR>/step.py" --stats
-python "<MEMORY_ANYWHERE_DIR>/step.py" --explain-query "topic risk_term"
+python "<MEMORY_ANYWHERE_DIR>/step.py" --explain-query "topic specific_term"
 python "<MEMORY_ANYWHERE_DIR>/step.py" --tidy [--apply | undo]
 ```
 
@@ -49,6 +49,7 @@ python "<MEMORY_ANYWHERE_DIR>/step.py" --tidy [--apply | undo]
 - Store **cross-client / cross-project reusable** takeaways **immediately in the turn they emerge**: (1) root causes & pitfalls, (2) user preferences/habits & hard constraints, (3) recurring patterns, design trade-offs & decisions, (4) environment/config changes, and (5) reusable paths, commands & interface contracts. Never record task progress, raw logs, or chitchat.
 - Pass back the stateless `baton` (`-b` / `baton`) verbatim on subsequent calls; omit on a fresh window's first recall.
 - Keep summaries concise (1–2 sentences). Appending past 300 chars automatically moves the old summary to `work/notes/<id>.md` and links it as a `ref`; replaced summaries and merged nodes are snapshotted in `memory/revisions/<id>.jsonl` (visible in `show`).
+- Keep `query` to **2–3 concrete entity/term words** (e.g. `"project specific_term"`): avoid generic filler (`debug`, `issue`, `排查`, `问题`) that triggers noisy body fallback, and keep acronyms uppercase (`CAN`/`MCP`) while using lowercase for regular words.
 - Skip on follow-ups in the same topic and casual chat; do not append memory banners to user replies.
 - Mark time-limited facts with `valid_until="YYYY-MM-DD"` (CLI `--valid-until`); expired nodes are flagged on recall and in `tidy`/`show`, not auto-deleted.
 - Run `step.py --tidy` in a separate session only when `Tidy suggested` / `建议整理` appears.
