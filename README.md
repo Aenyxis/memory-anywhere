@@ -8,7 +8,7 @@
 [![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](#why-memory-anywhere)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-> Share one lightweight local memory tree across AI coding agents with a shell or stdio MCP — **no `pip install`, no vector DB, no embedding API, no client hooks**.  
+> Share one lightweight local memory tree across AI coding agents with a shell or stdio MCP — **no `pip install`, no vector DB, no embedding API, no client hooks, no network calls: all data stays on your own disk**.  
 > **Tested on**: **Claude Code, DeepSeek Harness (`dsh`), Antigravity, QwenWork, WorkBuddy, Gemini CLI**.  
 > **Theoretically compatible (not individually tested)**: Claude Desktop, Cursor, Codex, Windsurf, Cline, ZCode, and any standard stdio MCP / CLI agent — if you hit a client quirk or have a dedicated integration recipe, please open an issue or PR!
 
@@ -31,16 +31,11 @@ Most AI memory tools fall into one of three traps: (1) dumping thousands of toke
 
 ### Core Design Pillars
 
-1. **Pointer-First, Ultra-Low Token Tax (~200–500 tokens/recall)**  
-   Nodes store only `title`, `keywords`, a `1–2 sentence takeaway`, and `refs` (file paths or URLs) — full documents live in your repo or `work/`. Appending past 300 chars automatically spills the prior summary into `work/notes/<id>.md` and links it as a `ref`, so the tree never bloats into a log dump.
-2. **Zero-Hook, Single-Call Self-Bootstrapping Stepper + Stateless Relay Baton (`baton`)**  
-   No fragile `PostToolUse` / `SessionStart` hooks that differ across clients and add 150–230 ms to every tool call. One command (`step.py` or MCP `memory_step`) **saves the current takeaway, reinforces used nodes, builds co-use edges, and recalls the next topic** — ending with a context-aware `Next:` hint and a 3-segment stateless `baton` (`s<step>.<time>.<4-hex-sig>`). Normal long runs stay quiet (with a 1-line reminder every 6 steps); a dropped baton on write, corrupted batons, overnight gaps, or post-tidy changes automatically trigger a compact rule refresh — all with just **5 rules of global prompt**.
-3. **Tree Taxonomy + Anti-Echo-Chamber Recall (`3 Core + 1 Cross-Branch/Cold`)**  
-   Tree position reflects **topic only** (anti-chain auto-parenting caps depth at 3 and attaches deep leaves as siblings); heat (`score`, with time-proportional 6h decay) controls **ranking only**. Every query returns up to **3 core hits** (metadata + local `refs` body fallback) plus **1 cross-branch association or neglected cold node** to surface forgotten connections across projects.
-4. **Concurrent, Human-Readable & Self-Maintaining**  
-   Reentrant cross-platform file locking (`msvcrt` on Windows / `fcntl` on POSIX + thread lock) keeps multi-session and subagent writes safe. Every commit renders a human-readable `memory/TREE.md`, and `tidy.py` detects duplicates, misplacements, wide branches, stale parent summaries, keyword bloat, and deep chains — with automatic backups and 1-command `undo`.
-5. **Fresh-Session Relay Over Marathon Chats (Prevent Attention Drift)**  
-   Long conversations inevitably dilute an agent's attention, inflate token cost, and increase hallucination or forgotten rules. Memory Anywhere is explicitly designed around **frequent fresh windows per milestone**: commit durable takeaways + `refs` pointers as you finish each stage, then open a clean new window and let `step` / `memory_step` restore the exact conclusions and file pointers with 100% fresh attention.
+- **Pointer-first, ultra-low token tax**: Nodes hold only `title + keywords + a 1–2 sentence takeaway + refs`; appending past 300 chars spills the prior summary into `work/notes/<id>.md` and links it as a `ref`, so the tree never bloats into a log dump.
+- **Zero-hook, single-call step**: `step.py` / `memory_step` atomically **saves → reinforces → builds co-use edges → recalls the next topic** in one call, ending with a `Next:` hint and a compact self-validating stateless baton; just **5 rules** of global prompt.
+- **Tree taxonomy + anti-echo-chamber recall**: Tree position reflects topic only and heat only ranks; every query returns **≤3 core hits + 1 cross-branch association or cold node**.
+- **Concurrent, human-readable & self-maintaining**: Reentrant cross-platform file lock, rendered `memory/TREE.md`, and `tidy.py` checks/backups/one-command `undo`.
+- **Fresh windows per milestone**: Commit conclusions + `refs`, then open a clean window and recall them at full attention.
 
 ---
 
@@ -59,9 +54,10 @@ python -B mcp_server.py --self-check
 ```
 
 > **Tip**: Keep your personal memory outside the git repo via `--root ~/.memory-anywhere` or `export MEMORY_ANYWHERE_ROOT=~/.memory-anywhere` (`memory/` and `work/` are also gitignored by default).  
+> **Requirements**: Python 3.9+, stdlib only; works on Windows / macOS / Linux (use `python3` if that's your alias; `~` in paths is expanded automatically).  
 > **Output language (`--lang`)**: All CLI & MCP output is bilingual (`auto` | `en` | `zh`). Default is `auto` (automatically follows the language of your current chat turn / input text). To lock a fixed language during install, pass `--lang en` / `--lang zh` (including with `--print-config`) or set `MEMORY_ANYWHERE_LANG=en|zh`.
 
-### 2. Daily CLI Usage (One Command, Four Optional Slots)
+### 2. Daily CLI Usage (All in One `step.py`)
 
 ```bash
 # 1. Start or switch topic (recall only; comma or space separated)
@@ -91,15 +87,40 @@ python step.py --root ~/.memory-anywhere -n "n-0012" -p n-0047
 
 On a fresh window's first call, omit `-b`/`baton`; after that, pass back the exact baton from the previous reply. A copy-pasted or fabricated baton fails verification and triggers `Recalibrate:`.
 
-**Example Output (English chat, `auto`):**
+**Minimal walkthrough (fresh window → first takeaway → pass the baton back):**
+
+```bash
+# 1) First recall in a fresh window (empty tree, no -b)
+python step.py --root ~/.memory-anywhere "Godot headless error"
+
+# 2) Pass back the baton from step 1; commit + recall in one call
+python step.py --root ~/.memory-anywhere "Godot headless error" \
+  -b "<baton from step 1>" \
+  -n "Godot headless error: run --import before --check-only [Godot,headless,import]" \
+  -r "/path/to/project.godot"
+```
+
+Sample output of step 2 (`auto` follows English chat; IDs and paths are illustrative):
 
 ```text
-Saved n-0018 (parent:n-0001 Godot Toolchain; fix parent via -n "n-0018" -p <id>)
-Recall: CI / build
-- n-0006 2026-12-11 CI rebuild cache pitfall: clean build dir before headless codegen, then run make -B -j | /path/to/ci_build.py
-- Cross n-0011 2026-12-08 Schema migration checklist: verify generated bindings after protocol matrix updates | work/2026-11-26-migration.md
-Next: python step.py -b s2.1k9h.9f3a -n "Title: takeaway" -r "path" -u "n-0018" (update "n-0018 +extra") | Add "next topic" on switch
+Saved n-0001 (parent:root; fix parent via -n "n-0001" -p <id>)
+Recall: Godot / headless / error
+- n-0001 2026-12-15 Godot headless error: run --import before --check-only | /path/to/project.godot
+Next: python step.py -b s2.xbew.1.b007 -n "Title: takeaway" -r "path" -u "n-0001" (update "n-0001 +extra") | Add "next topic" on switch
 ```
+
+**CLI ⇄ MCP parameter map:**
+
+| Purpose | CLI (`step.py`) | MCP (`memory_step` / `memory_show` / `memory_view`) |
+| :--- | :--- | :--- |
+| Recall / switch topic | positional arg or `--query` | `memory_step(query="...")` |
+| Commit / update | `-n` / `--note` | `note` |
+| Ref pointers (repeatable) | `-r` / `--ref` | `refs=[...]` |
+| Used node IDs | `-u` / `--used` | `used` |
+| Parent / reparent | `-p` / `--parent` | `parent` |
+| Relay baton | `-b` / `--baton` | `baton` |
+| Valid until | `--valid-until` | `valid_until` |
+| Node details / canopy | `--show n-0001` / `--view` | `memory_show(id="n-0001")` / `memory_view(mode="view")` |
 
 ### 3. Maintenance Commands (Low Frequency)
 
@@ -116,6 +137,22 @@ python step.py --root ~/.memory-anywhere --tidy --apply     # Backup, archive do
 python step.py --root ~/.memory-anywhere --tidy undo        # Roll back to latest backup
 ```
 
+### 4. Data Directory & Backups
+
+```text
+<DATA_DIR>/                    # recommended ~/.memory-anywhere (outside the git repo)
+├─ memory/
+│  ├─ tree.json                # primary data (written atomically)
+│  ├─ TREE.md                  # human-readable outline (rendered on every commit)
+│  ├─ events.jsonl             # event/recall/baton log (auto-rotates past 512 KB)
+│  ├─ revisions/<id>.jsonl     # pre-change node snapshots
+│  ├─ backup/tree-*.json       # automatic tidy --apply backups (latest 10 kept)
+│  └─ .lock                    # cross-process file lock
+└─ work/notes/<id>.md          # overflow notes when a summary passes 300 chars (body-searchable)
+```
+
+**Backup / migration**: `<DATA_DIR>` is fully self-contained — copy it to back up or move machines. `--tidy --apply` creates a backup automatically and `--tidy undo` restores the latest one. The file lock only serializes processes on the same machine/filesystem; sync across machines by copying the data directory.
+
 ---
 
 ## Connect to Any AI Client
@@ -124,16 +161,12 @@ Choose **MCP** (best for Claude Desktop, Cursor, Antigravity, Windsurf, ZCode, C
 
 ### Option A: MCP Server (`mcp_server.py`)
 
-Exposes 3 focused tools with standard MCP `annotations` (`readOnlyHint` on `memory_show` / `memory_view` so supporting clients skip unnecessary permission prompts): `memory_step` (commit + recall), `memory_show` (inspect node), and `memory_view` (dashboard / health check).
+Exposes 3 tools (`memory_step`, `memory_show`, `memory_view`; the read-only two carry MCP `readOnlyHint` annotations so supporting clients skip permission prompts). The stdio server supports both the legacy `initialize` handshake and the **MCP 2026-07-28 stateless protocol**, and includes compact `instructions` in both initialize/discover results (clients honoring them need no global prompt; the prompt stays as fallback).
 
-The stdio server supports **both** the legacy `initialize` handshake and the **MCP 2026-07-28 stateless protocol** (`server/discover`, per-request `_meta` protocol version, `resultType`/cache hints); both initialize and discover results include compact server `instructions` so clients that honor them get the memory rules without a global prompt (the prompt remains a fallback).
-
-**Generate ready-to-paste config for your machine (optional `--lang auto|en|zh`, default `auto` follows chat language):**
+**Print ready-to-paste configs for this machine** (Claude Code, generic `mcpServers`, ZCode and DSH; modifies nothing — add `--lang en|zh` to lock language):
 
 ```bash
 python step.py --root ~/.memory-anywhere --print-config
-# Or lock MCP & CLI output to English or Chinese:
-python step.py --root ~/.memory-anywhere --lang en --print-config
 ```
 
 **Claude Code (user-scoped so cross-project memory works in every repo):**
@@ -144,12 +177,7 @@ claude mcp add --scope user memory-anywhere -- python -B "/abs/path/to/memory-an
 
 Then append the 5-rule block from [GLOBAL_PROMPT.md](GLOBAL_PROMPT.md) to `~/.claude/CLAUDE.md` (and optionally copy [skills/memory-anywhere/SKILL.md](skills/memory-anywhere/SKILL.md) to `~/.claude/skills/memory-anywhere/SKILL.md`).
 
-**Antigravity (Settings → MCP Manager vs Plugin Directory):**
-
-- **Quick MCP-only setup**: paste the generic `mcpServers` JSON below in **Settings → MCP Manager** (always include explicit `--root`).
-- **Recommended full plugin setup (MCP + global rules together)**: copy [integrations/antigravity-plugin/](integrations/antigravity-plugin/) to `~/.gemini/config/plugins/memory-anywhere/` (`plugin.json`, `mcp_config.json`, `rules/AGENTS.md`) and replace the placeholder paths. Under Antigravity's lazy MCP loading, the server name is prefixed as `memory-anywhere_memory-anywhere` (already declared in the template `rules/AGENTS.md`); keep lazy loading enabled (if eager loading injects `toolSummary`, `mcp_server.py` also safely ignores unknown fields).
-
-**Generic MCP Clients (Claude Desktop / Cursor / Windsurf / Cline, etc.):**
+**Generic MCP clients (Claude Desktop / Cursor / Windsurf / Cline, etc.):**
 
 ```json
 {
@@ -162,46 +190,15 @@ Then append the 5-rule block from [GLOBAL_PROMPT.md](GLOBAL_PROMPT.md) to `~/.cl
 }
 ```
 
-**ZCode (`~/.zcode/cli/config.json`):**
+**Client-specific:**
+- **Antigravity**: paste the JSON above in **Settings → MCP Manager**, or copy [integrations/antigravity-plugin/](integrations/antigravity-plugin/) to `~/.gemini/config/plugins/memory-anywhere/` (MCP + rules in one step; under lazy loading the server name is `memory-anywhere_memory-anywhere`).
+- **ZCode / DeepSeek Harness (`dsh`)**: run `--print-config` for the exact shape (ZCode nests under `mcp.servers` in `~/.zcode/cli/config.json`; DSH gets a `cordis.patch.yml`). For DSH you can also add the stdio server in **Settings → MCP Manager**, or copy [integrations/dsh-bundle/](integrations/dsh-bundle/) and replace the placeholder paths (don't edit the profile's `cordis.yml` directly; prefer `python` on `PATH` and set `failOnStartupError: true`).
 
-```json
-{
-  "mcp": {
-    "servers": {
-      "memory-anywhere": {
-        "type": "stdio",
-        "command": "python",
-        "args": ["-B", "/abs/path/to/memory-anywhere/mcp_server.py", "--root", "/abs/path/to/.memory-anywhere"]
-      }
-    }
-  }
-}
-```
-
-**DeepSeek Harness (`dsh`):**
-
-Add via **Settings → MCP Manager** (`stdio`, command `python`, args `["-B", "/abs/path/to/memory-anywhere/mcp_server.py", "--root", "/abs/path/to/.memory-anywhere"]`), or install a minimal config bundle via `plugin_manager install_bundle` (do **not** edit the profile's `cordis.yml` directly — DSH assembles it from bundle patches; prefer `command: python` on `PATH` instead of a version-pinned Python path, and set `failOnStartupError: true` so startup errors surface immediately):
-
-```yaml
-# cordis.patch.yml (paired with package.json containing "dsh": {"bundle": {"patch": "./cordis.patch.yml"}})
-- insert:
-    - id: mcp-memory-anywhere
-      name: '@deepseek-ai/dsh-mcp-client'
-      config:
-        serverName: memory-anywhere
-        transport: stdio
-        command: python
-        args: ['-B', '/abs/path/to/memory-anywhere/mcp_server.py', '--root', '/abs/path/to/.memory-anywhere']
-        failOnStartupError: true
-```
-
-Or copy the ready-to-edit bundle at [integrations/dsh-bundle/](integrations/dsh-bundle/) and replace `<MEMORY_ANYWHERE_DIR>` / `<DATA_DIR>` with your paths (it includes `package.json`, `cordis.patch.yml`, locale strings, docs and an icon).
-
-> **Security & Sandboxes**: Always pass explicit `--root` (or set `MEMORY_ANYWHERE_ROOT`) so your data stays cleanly outside the code directory — tool schemas intentionally omit `root` to prevent prompt-injection redirection. Avoid placing `--root` inside `~/.zcode/cli/memories` (both use a `memory/` subfolder). In restricted-write sandboxes (such as DSH's default `workspace-write` session), use MCP `memory_step` for writes; read-only CLI commands (`--check`, `--view`, `--show`, query-only `step.py`) automatically fall back to lock-free reads.
+> **Security & Sandboxes**: Always pass explicit `--root` (or set `MEMORY_ANYWHERE_ROOT`) so data stays outside the code directory — tool schemas intentionally omit `root` to prevent prompt-injection redirection. Avoid `~/.zcode/cli/memories` (both use a `memory/` subfolder). In restricted-write sandboxes (e.g. DSH `workspace-write`), use MCP `memory_step` for writes; read-only CLI commands (`--check`, `--view`, `--show`, query-only `step.py`) fall back to lock-free reads automatically.
 
 ### Option B: CLI + 5-Rule Global Prompt
 
-Append the 5-rule block from [GLOBAL_PROMPT.md](GLOBAL_PROMPT.md) to your client's global instructions (`~/.claude/CLAUDE.md`, `$DSH_HOME/AGENTS.md` / `~/.dsh/AGENTS.md`, `~/.zcode/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.codebuddy/rules/`, `~/.qwenworkcn/awareness/main/AGENTS.md`, Cursor User Rules, etc.), or install the skill from [skills/memory-anywhere/SKILL.md](skills/memory-anywhere/SKILL.md) (DeepSeek Harness: `~/.dsh/skills/memory-anywhere/SKILL.md`; OpenCode / compatible clients: `~/.agents/skills/memory-anywhere/SKILL.md`).
+Append the 5-rule block from [GLOBAL_PROMPT.md](GLOBAL_PROMPT.md) to your client's global instructions (`~/.claude/CLAUDE.md`, `~/.dsh/AGENTS.md`, `~/.zcode/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.codebuddy/rules/`, `~/.qwenworkcn/awareness/main/AGENTS.md`, Cursor User Rules, etc.), or install the skill from [skills/memory-anywhere/SKILL.md](skills/memory-anywhere/SKILL.md) (DeepSeek Harness: `~/.dsh/skills/memory-anywhere/SKILL.md`; OpenCode / compatible clients: `~/.agents/skills/memory-anywhere/SKILL.md`).
 
 ---
 
@@ -215,47 +212,40 @@ Append the 5-rule block from [GLOBAL_PROMPT.md](GLOBAL_PROMPT.md) to your client
 flowchart TD
     Start(["Start / New Window"]) --> Recall["1. Recall Only<br/>query='topic specific_term'"]
     Recall --> Work["Execute Task"]
-    Work --> Next{"Turn outcome?"}
 
-    Next -.->|"Nothing new · follow-up / chitchat"| Work
-    Next -->|"Nothing new · switch topic"| Recall
-    Next ==>|"Milestone · same topic"| Save["2. Checkpoint Only<br/>note + refs + used"]
-    Next ==>|"Milestone · next topic"| Both["3. Checkpoint + Recall (Relay)<br/>note + refs + used + query"]
+    Work -->|"Nothing new · same topic / chit-chat"| Work
+    Work -->|"Nothing new · switch topic"| Recall
+    Work -->|"Milestone · same topic"| Save["2. Checkpoint Only<br/>note + refs + used"]
+    Work -->|"Milestone · switch topic"| Relay["3. Checkpoint + Recall (Relay)<br/>note + refs + used + query"]
 
-    Save --> EndOrCont{"Continue or fresh window?"}
-    EndOrCont -.->|"Continue current task"| Work
-    EndOrCont -->|"Wrap up / fresh-window handoff"| End(["End Session"])
-
-    Both ==>|"Enter next task with recalled context"| Work
+    Save --> Work
+    Save -->|"Wrap up / fresh window"| End(["End Session"])
+    Relay --> Work
 ```
 
 ### 2. Single-Lock Atomic Pipeline
 
-Each `step` / `memory_step` call executes in a single critical section:
+Each `step` / `memory_step` call runs in a single critical section:
 
-1. **Lock & Read-Only Fallback**: Acquires a reentrant cross-platform file lock (`msvcrt` / `fcntl` + thread lock). Read-only queries automatically fall back to lockless read if the data directory is not writable in a sandbox.
-2. **Commit Stage (when `note` or `used` is provided)**:
-   - Splits `Title: summary [kw1,kw2]` (or updates `n-xxxx` via replace / `+` append, automatically following `merged_into` if a node was merged during tidy).
-   - Auto-parents with anti-chain depth cap (`≤3` levels; deep leaves attach as siblings; reparent anytime via `-p`).
-   - Automatically spills summaries appended past `300` chars into `work/notes/<id>.md` and links it as a `ref`.
-   - Applies heat boost (new node `+3`, `used` nodes reinforced, direct parent `+1` only), builds co-use edges (`links`), accumulates time-proportional decay (one step per elapsed 6h, at least one on a calendar-day change, capped at 30 per commit), atomically writes `memory/tree.json`, and renders `memory/TREE.md`. Optional `valid_until` marks time-limited nodes; expired nodes are flagged but never auto-deleted.
-3. **3-Zone Recall & Stateless Relay Baton**:
-   - When `query` is provided, tokenizes multi-angle query terms, scores node metadata + local `refs` body fallback, and returns **≤3 core hits + 1 cross-branch association or neglected cold node**.
-   - Verifies and issues a 3-segment stateless `baton` (`-b` / `baton`, zero extra local files, naturally safe for multi-window and subagent fan-out; salt includes `root_uid`, `root.created`, and `tidy_ver` so old-window batons auto-refresh after tidy or tree replacement). Normal turns stay quiet (with a 1-line `Reminder(s6):` every 6 steps); an invalid/stale baton or a missing baton on write injects a compact `Recalibrate:` or `Refresh:` (a fresh recall without a baton just issues `s1`), followed by a state-aware `Next:` line and `Tidy suggested:` only when thresholds are exceeded.
+1. **Lock & read-only fallback**: Reentrant cross-platform file lock (`msvcrt` / `fcntl` + thread lock); read-only queries fall back to lockless reads when the data dir is not writable in a sandbox.
+2. **Commit stage (when `note` or `used` is given)**: Parses `Title: summary [kw1,kw2]` (`n-xxxx` replaces, `补充：` / `+` appends, follows `merged_into` automatically); auto-parents with a depth cap of `≤3` (reparent via `-p`); spills summaries appended past `300` chars to `work/notes/<id>.md` and links it as a `ref`; updates heat (new `+3`, `used` reinforced, direct parent `+1` only) and co-use edges, applies time-proportional 6h decay (≥1 step on calendar-day change, cap 30 per commit), atomically writes `memory/tree.json`, and renders `memory/TREE.md`; optional `valid_until` flags expiry without ever deleting.
+3. **3-zone recall & baton**: Splits `query` into angles, scores metadata + local `refs` body fallback, and returns **≤3 core hits + 1 cross-branch association or neglected cold node**. Verifies/issues the stateless `baton` (v3, with an optional previous-turn shown-ID segment; salt includes `root_uid` / `root.created` / `tidy_ver`, so old-window batons refresh after tidy or a tree swap): normal turns stay quiet, `Reminder(s6):` appears every 6 steps, and missing/invalid/stale batons inject `Recalibrate:` / `Refresh:` (a fresh recall without a baton just issues `s1`), always ending with `Next:` (plus `Tidy suggested:` only when thresholds are exceeded).
 
 ### 3. Stateless Relay Baton (Zero-Hook Anti-Drift)
 
-Long conversations suffer from **Lost-in-the-Middle** attention decay: early system rules get buried under code and logs, causing agents to drift into logging task progress or dropping tool habits. Memory Anywhere solves this **without client hooks or session files** via a compact 3-segment self-validating baton carried in each window's own context:
+Long conversations suffer **Lost-in-the-Middle** attention decay: early rules get buried under code and logs, so agents drop habits or act on stale context. Memory Anywhere avoids **hooks and session files** via a compact self-validating baton carried in each window's own context:
 
 ```text
-s<step>.<b36_min>.<4-hex-sig>    # e.g. s2.1k9f.a4c2 (~12 chars, 2–3 tokens)
+s<step>.<b36_min>[.<shown-ids>].<4-hex-sig>
+# e.g. s2.1k9f.a4c2 (no shown nodes) / s2.xbew.1.b007 (previous turn showed n-0001)
 ```
 
-- **`s<step>`**: Consecutive relay step counter (`s1` → `s2` → ...), isolated per window/subagent because the server stores no session state.
-- **`<b36_min>`**: Base-36 minute timestamp (since `2024-01-01 UTC`) for idle/overnight detection.
-- **`<4-hex-sig>`**: 4-hex SHA-256 tag salted with `root_uid` + `root.created` + `tidy_ver` — catches LLM hallucinations/truncation and auto-invalidates stale windows after `tidy.py` restructures, `undo`, or a tree/data-root swap.
+- **`s<step>`**: Consecutive relay counter (`s1` → `s2` → ...); the server is stateless, so windows/subagents stay isolated.
+- **`<b36_min>`**: Base-36 minutes since `2024-01-01 UTC` for idle/overnight detection.
+- **`<shown-ids>`** (optional): Compact node numbers shown in the previous recall (e.g. `1` or `1-4-12`), used to soft-demote near-ties on the next turn; omitted when no nodes were shown.
+- **`<4-hex-sig>`**: 4-hex SHA-256 tag salted with `root_uid` + `root.created` + `tidy_ver` — catches hallucinations/truncation and invalidates old windows after `tidy.py`, `undo`, or a tree/data-root swap.
 
-**Tiered Fail-Open Recalibration** (never blocks reads or writes; injects reminders right at the end of tool output where LLM attention is highest):
+**Tiered Fail-Open Recalibration** (never blocks reads or writes; injects reminders at the end of tool output where LLM attention is highest):
 
 | Signal | Trigger | Action |
 | :--- | :--- | :--- |
@@ -264,16 +254,14 @@ s<step>.<b36_min>.<4-hex-sig>    # e.g. s2.1k9f.a4c2 (~12 chars, 2–3 tokens)
 | **Idle / Cross-day (`stale`)** | Gap ≥ 60 min or calendar day changed | `Refresh:` (re-verify disk files) + reset to `s1` |
 | **Invalid / Dropped (`calibrate`)** | Missing baton on write, bad sig, or `tidy_ver` changed | 2-line `Recalibrate:` (re-anchor core rules) + reset to `s1` |
 
-Paired with **`merged_into` auto-following**, any old window referencing a node ID merged during `tidy.py merge` is transparently redirected to the surviving target node.
+Paired with **`merged_into` auto-following**, old windows referencing merged node IDs are transparently redirected to the surviving node.
 
 ### 4. Fresh-Window Handoff (Why Fresh Sessions Produce Higher Quality)
 
-A 30–50 turn marathon chat fills the context window with stale stack traces, superseded diffs, and diluted instructions — causing models to forget early rules or confuse old code versions with current files. Opening a **fresh window** with Memory Anywhere often delivers **higher-quality continuity**: the new session starts with 100% clean attention, pulls only the distilled takeaways via `memory_step`, and reads the latest source of truth directly from disk via `refs`.
+After 30–50 turns, a marathon chat is full of stale stack traces and superseded diffs — models forget rules or mix up old code versions. **A fresh window with Memory Anywhere delivers higher-quality continuity**: clean attention, distilled takeaways via `memory_step`, and the latest source of truth read from disk via `refs`. To hand off mid-task without losing progress:
 
-When a long session gets crowded mid-task and you want to hand off cleanly without losing in-progress state:
-
-1. **Write a short handoff checklist** in the current window (e.g. `TODO.md` or `work/notes/handoff.md` listing *Done / Remaining / Key file paths / Pitfalls*) and commit a pointer node via `memory_step(note="...", refs=["path/to/handoff.md"])`.
-2. **Open a fresh window** with concrete project/task keywords (no need to mention `memory_step` — concrete keywords automatically trigger recall; just avoid opening with a bare `"continue"`):
+1. **Write a handoff checklist** (`TODO.md` or `work/notes/handoff.md` listing *Done / Remaining / Key paths / Pitfalls*) and commit a pointer node via `memory_step(note="...", refs=["path/to/handoff.md"])`.
+2. **Open a fresh window** with concrete project/task keywords (no need to mention `memory_step` — keywords trigger recall automatically; just don't open with a bare `"continue"`):
    ```text
    Continue <project / task keywords>: check the handoff checklist and latest files first, then proceed with the next unfinished item.
    ```
@@ -286,10 +274,12 @@ When a long session gets crowded mid-task and you want to hand off cleanly witho
 final(u) = relevance(u) × prior(u) × novelty(u)
 ```
 
-1. **Fielded Lexical Match + Lightweight IDF + Body Fallback**: Queries split into angles and score each node across `title` (`+4.0`), `keywords` (`+3.5` exact / `+2.0` boundary-safe substring), `summary` (`+2.0`), and a gated token-overlap fallback (ASCII word boundaries prevent `AI` ⊂ `Email` or `build` ⊂ `rebuild`; CJK requires ≥2 overlapping bigrams covering ≥half the angle). Multi-word queries on trees with `≥6` nodes apply smooth BM25-style IDF weights clamped to `[0.7, 1.3]` (normalized over matched angles only, so unmatched angles never drag down other weights) so rare technical terms outweigh ubiquitous project names; Core eligibility still gates on the raw, unweighted match score. Only when an angle's best metadata hit is `<3.0` does the engine scan local `refs` files (cached by `(path, mtime, size)`), adding a pointer score without ever dumping raw file text into the prompt; all-uppercase ASCII acronyms such as `CAN`/`PWM` match case-sensitively in body files.
-2. **Tree-Aware Soft Inheritance & Leaf-First Selection**: The tree acts as an implicit taxonomy without fragile hard pruning. A node inherits discounted ancestor scores (`0.5 × 0.7^depth`) only when its own metadata clears the Core threshold and it covers at least half the query angles; inheritance averages over uncovered angles, is capped at `0.5 ×` its own score, and does not re-propagate along the association graph. This lets a cold specific leaf (e.g. `TMCU2.5 > CAN 500ms`) outrank a max-heat project hub on `"TMCU2.5 CAN"` while preventing multi-angle inflation, body-only unlocking, and broad `"TMCU2.5"` queries still returning the parent. Once a descendant wins a Core slot, its core-eligible ancestors are folded out of the Core/extra slots; a cleanly truncated `[Parent]` breadcrumb is shown only when the parent is not itself among the results.
-3. **Degree-Damped 2-Hop Association Graph**: Cross-branch auto-links (`+0.75`), same-turn co-use edges (`+1/(n-1)`), and manual links (`3.0`) form an undirected graph. Relevance propagates up to 2 hops with `0.35 × (1/√max(1, deg/2)) × w/(w+2)`—damping high-degree hubs and blocking hop-2 bounce-back to the sender—so strongly associated notes can surface even with zero literal keyword overlap.
-4. **Bounded Prior, Baton Novelty & Slot Selection**: Heat acts only as a bounded tie-breaker (`prior ∈ [1.0, 1.3]`, never overriding stronger matches). Relay baton v3 carries the previous turn's shown node IDs and applies a `0.55` soft novelty discount so near-ties rotate across consecutive turns while dominant matches stay on top. Compact recall returns **3 Core + 1 Extra** (preferring a different top-level branch when within 60% of the top remaining score), and zero-hit queries list the nearest titles for quick query refinement. Inspect any query's exact breakdown (including IDF weights and `inh=` scores) anytime via `python step.py --explain-query "..."`.
+> Terms: **3-zone retrieval** = core trunk + 2-hop association spread + cold-node salvage; **Core threshold** = the raw (pre-IDF) match score bars; **Extra slot** = the 1 extra cross-branch association or cold node returned beyond the 3 Core hits.
+
+- **Fielded match + IDF + body fallback**: Queries split into angles and score across `title` (`+4.0`), `keywords` (`+3.5` exact / `+2.0` boundary-safe substring), `summary` (`+2.0`), and gated token-overlap fallback (ASCII word boundaries keep `AI` out of `Email`; CJK needs ≥2 bigrams covering ≥ half an angle). Multi-word queries on trees with `≥6` nodes apply smooth BM25-IDF clamped to `[0.7, 1.3]` (normalized over matched angles only); Core eligibility still gates on the raw score. Only when an angle's best metadata hit is `<3.0` does it scan `refs` files (cached by `(path, mtime, size)`), adding a pointer score without dumping body text; all-uppercase acronyms (`CAN`/`PWM`) match case-sensitively in bodies.
+- **Tree-aware soft inheritance & leaf-first selection**: A node inherits discounted ancestor scores (`0.5 × 0.7^depth`, averaged over uncovered angles, capped at `0.5 ×` own score, no re-propagation) only when its own metadata clears Core and covers ≥ half the angles. Cold leaves (e.g. `TMCU2.5 > CAN 500ms`) thus outrank a hot hub on `"TMCU2.5 CAN"`, while a broad `"TMCU2.5"` still returns the parent; once a descendant wins a Core slot, eligible ancestors give way, and a truncated `[Parent]` breadcrumb appears only when the parent isn't in the results.
+- **Degree-damped 2-hop association graph**: Cross-branch auto-links (`+0.75`), same-turn co-use (`+1/(n-1)`), and manual links (`3.0`) form an undirected weighted graph; relevance propagates ≤2 hops by `0.35 × (1/√max(1, deg/2)) × w/(w+2)`, damping hubs and blocking hop-2 bounce-back.
+- **Bounded prior, novelty & slots**: Heat is only a bounded tie-breaker (`prior ∈ [1.0, 1.3]`); baton v3 carries the previous turn's shown IDs with a `0.55` soft discount so near-ties rotate. Recall returns **3 Core + 1 Extra** (preferring a different top-level branch when within 60% of the top remaining score), lists nearest titles on zero hits, and `python step.py --explain-query "..."` prints the full breakdown (IDF weights, `inh=` scores).
 
 ---
 
@@ -305,9 +295,9 @@ Measured on pure Python 3.12.10 stdlib (Windows, single JSON store, no extension
 
 > `tidy.py` uses an exact prefix-filtered inverted index for Jaccard duplicate detection (mathematically identical to full pairwise scan, ~14–100× faster at 500–3,000 nodes).
 
-> **Reproducibility note**: The numbers below are historical measurements from the author's real multi-project tree, not generated by the repository test suite. For a deterministic, dependency-free retrieval regression gate, run `python -B bench/run_bench.py --check` (also executed in CI).
-
 ### Real-World Recall & Association Metrics
+
+> **Reproducibility note**: The numbers below are historical measurements from the author's real multi-project tree, not generated by the repository test suite. For a deterministic, dependency-free retrieval regression gate, run `python -B bench/run_bench.py --check` (also executed in CI).
 
 Measured on a multi-project engineering tree (**118 active nodes, 10 top branches, 325 rounds, 649 events, 115 historical queries**, compact **3 Core + 1 Extra** mode):
 
@@ -328,11 +318,17 @@ Measured on a multi-project engineering tree (**118 active nodes, 10 top branche
 
 ## Scope & Trade-Offs
 
-- **What it excels at**: Distilled cross-project experience — **root causes, user preferences/habits & hard constraints, recurring patterns/design decisions, environment/config changes, and path/interface contracts** across multiple AI clients (**up to ~3,000–5,000 pointer nodes** comfortably).
-- **What it intentionally does NOT do**: Because it has zero embedding/vector dependencies, it **does not perform pure cross-lingual or zero-overlap semantic synonym matching** (searching `"auth expired"` will not match a node containing only `"登录失效"` unless they share a term, keyword, or co-use edge). Pass 2–4 concrete angles (e.g. `"OAuth token 登录失效"`) for high recall.
-- **Experience only, no task progress or logs**: Task progress is already easy to read from the codebase and file state. Memory Anywhere intentionally **does not record task progress or raw execution logs**, keeping the tree high-signal and focused strictly on reusable experience and pointers.
-- **Long-session drift & stateless baton**: Because Memory Anywhere is zero-hook and prompt-driven, every `step` / `memory_step` call issues a 3-segment stateless `baton` and a self-contained `Next:` line. Normal long runs stay quiet (with a 1-line reminder every 6 steps) without nagging; a dropped baton on write, corrupted batons, overnight/60-min gaps, or post-tidy changes automatically trigger a compact rule refresh. If you prefer extra reminders in a hook-capable client, you can still add a lightweight client hook of your own.
-- **Time-limited facts & history**: Optional `valid_until` marks environment/config facts that expire; expired nodes are surfaced with a warning instead of being silently trusted or deleted. Replaced summaries and merged nodes keep pre-change snapshots in `memory/revisions/<id>.jsonl` (browsable via `show`).
+- **What it excels at**: Distilled cross-project experience — **root causes, user preferences/habits & hard constraints, recurring patterns/design decisions, environment/config changes, and path/interface contracts** (up to ~3,000–5,000 pointer nodes comfortably).
+- **What it intentionally does NOT do**: Zero embedding dependencies, so it **does not perform zero-overlap cross-lingual semantic matching** (searching `"auth expired"` won't match a node containing only `"登录失效"`). Pass 2–4 concrete angles (e.g. `"OAuth token 登录失效"`) for high recall.
+- **Time-limited facts & history**: Optional `valid_until` marks expiring environment/config facts (flagged in recall, never silently trusted or deleted); pre-change snapshots of replaced/merged nodes live in `memory/revisions/<id>.jsonl` (browse via `show`).
+
+---
+
+## FAQ
+
+- **Will concurrent clients / subagents conflict?** On one machine they share a cross-platform reentrant file lock, so writes are serialized; read-only commands fall back to lockless reads when writes are blocked. There is no cross-machine sync service — copy the data directory to move or back it up.
+- **Why didn't a query find a memory?** Retrieval is zero-dependency lexical matching plus association, not cross-lingual embedding search. Query with 2–4 concrete angles (keep acronyms uppercase, e.g. `"OAuth token 登录失效"`) and avoid filler like `debug` / `issue`; run `--explain-query "..."` to see how each angle scored.
+- **Writes fail in my sandbox?** In restricted-write sessions (e.g. DSH `workspace-write`), commit through MCP `memory_step`; read-only CLI commands (`--check`, `--view`, `--show`, query-only `step.py`) automatically use lockless reads.
 
 ---
 
@@ -347,6 +343,10 @@ Measured on a multi-project engineering tree (**118 active nodes, 10 top branche
 - `integrations/dsh-bundle/` — Ready-to-edit DeepSeek Harness (`dsh`) config bundle (`cordis.patch.yml`, `package.json`, locale/docs)
 - `bench/run_bench.py` — Deterministic synthetic retrieval regression gate (CI)
 - `CHANGELOG.md` — Release history and changelog
+
+## Contributing
+
+Issues and PRs are welcome. Before submitting, run the same checks as CI: `python -B tree.py --self-check`, `step.py --self-check`, `tidy.py --self-check`, `mcp_server.py --self-check`, and `python -B bench/run_bench.py --check`. See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ## License
 
