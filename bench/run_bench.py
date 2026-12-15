@@ -70,6 +70,10 @@ def make_fixture():
           "复杂Boss按阶段拆分AI行为树避免状态爆炸")
     _node(data, "n-0011", "车规CAN故障保持", ["CAN", "故障", "500ms"],
           "故障信号保持下限500ms防抖动误报")
+    _node(data, "n-0012", "TMCU2.5 工程总览", ["TMCU2.5", "工程"],
+          "主控工程路径与基础构建说明")
+    _node(data, "n-0013", "执行器PWM诊断", ["执行器", "PWM", "开短路"],
+          "两档风扇执行器PWM开短路诊断时序", parent="n-0012")
     T.add_assoc(data["nodes"], "n-0001", "n-0006", 1.0)
     T.add_assoc(data["nodes"], "n-0002", "n-0007", 1.0)
     T.add_assoc(data["nodes"], "n-0005", "n-0008", 1.0)
@@ -86,6 +90,7 @@ CASES = [
     ("AI 行为树", "n-0010"),
     ("阶段拆分行为树", "n-0010"),
     ("CAN 500ms", "n-0011"),
+    ("TMCU2.5 执行器", "n-0013"),
 ]
 
 NEGATIVE_CASES = [

@@ -278,6 +278,19 @@ When a long session gets crowded mid-task and you want to hand off cleanly witho
    Continue <project / task keywords>: check the handoff checklist and latest files first, then proceed with the next unfinished item.
    ```
 
+### 5. Retrieval & Tree-Aware Association Engine
+
+`step.py`, `tree.py query`, and `--explain-query` share one zero-dependency scoring formula:
+
+```text
+final(u) = relevance(u) × prior(u) × novelty(u)
+```
+
+1. **Fielded Lexical Match + Lightweight IDF + Body Fallback**: Queries split into angles and score each node across `title` (`+4.0`), `keywords` (`+3.5` exact / `+2.0` boundary-safe substring), `summary` (`+2.0`), and a gated token-overlap fallback (ASCII word boundaries prevent `AI` ⊂ `Email` or `build` ⊂ `rebuild`; CJK requires ≥2 overlapping bigrams covering ≥half the angle). Multi-word queries on trees with `≥6` nodes apply smooth BM25-style IDF weights clamped to `[0.7, 1.3]` so rare technical terms outweigh ubiquitous project names. Only when an angle's best metadata hit is `<3.0` does the engine scan local `refs` files (cached by `(path, mtime, size)`), adding a pointer score without ever dumping raw file text into the prompt.
+2. **Tree-Aware Soft Inheritance & Leaf-First Selection**: The tree acts as an implicit taxonomy without fragile hard pruning. When a leaf node matches at least one query angle on its own, it inherits discounted scores (`0.5 × 0.7^depth`) from its ancestors for any remaining unmatched angles—allowing a cold specific leaf (e.g. `TMCU2.5 > CAN 500ms`) to outrank a max-heat project hub on `"TMCU2.5 CAN"`, while a broad `"TMCU2.5"` overview query still returns the parent. Once a descendant wins a Core slot, its ancestors are folded out of the Core/extra slots and surfaced as a compact `[Parent]` breadcrumb on the leaf line.
+3. **Degree-Damped 2-Hop Association Graph**: Cross-branch auto-links (`+0.75`), same-turn co-use edges (`+1/(n-1)`), and manual links (`3.0`) form an undirected graph. Relevance propagates up to 2 hops with `0.35 × (1/√max(1, deg/2)) × w/(w+2)`—damping high-degree hubs and blocking hop-2 bounce-back to the sender—so strongly associated notes can surface even with zero literal keyword overlap.
+4. **Bounded Prior, Baton Novelty & Slot Selection**: Heat acts only as a bounded tie-breaker (`prior ∈ [1.0, 1.3]`, never overriding stronger matches). Relay baton v3 carries the previous turn's shown node IDs and applies a `0.55` soft novelty discount so near-ties rotate across consecutive turns while dominant matches stay on top. Compact recall returns **3 Core + 1 Extra** (preferring a different top-level branch when within 60% of the top remaining score), and zero-hit queries list the nearest titles for quick query refinement. Inspect any query's exact breakdown anytime via `python step.py --explain-query "..."`.
+
 ---
 
 ## Performance Benchmarks

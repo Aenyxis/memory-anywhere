@@ -860,12 +860,14 @@ def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent=
                     badge = "%s " % (badge_zh.get(kind, kind) if lg == "zh" else badge_en.get(kind, kind))
                 dt = (n.get("updated") or n.get("created") or "")[:10]
                 dt_s = (" " + dt) if dt else ""
+                par_id = n.get("parent") or ""
+                par_s = ("[%s] " % (nodes[par_id].get("title") or "")[:16]) if (par_id and par_id != root_id and par_id in nodes) else ""
                 ref_s = ", ".join((n.get("refs") or [])[:2]) or "-"
                 _summ_raw = n.get("summary") or ""
                 _trunc = T.tr(lg, "…[截断，用 memory_show/--show 看全文]", "…[truncated; use memory_show/--show]")
                 summ = _summ_raw[:140] + (_trunc if len(_summ_raw) > 140 else "")
                 exp_s = T.tr(lg, " [已过期]", " [EXPIRED]") if T.is_expired(n) else ""
-                print("- %s%s%s %s: %s | %s%s" % (badge, n["id"], dt_s, n["title"], summ, ref_s, exp_s))
+                print("- %s%s%s %s%s: %s | %s%s" % (badge, n["id"], dt_s, par_s, n["title"], summ, ref_s, exp_s))
         else:
             print(T.tr(lg, "- (无相关记录)", "- (no matching memory)"))
             near = T.nearest_titles(data, angles)

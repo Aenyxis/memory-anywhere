@@ -23,6 +23,7 @@ import datetime
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -123,6 +124,8 @@ PROP_ALPHA = 0.35               # 联想图传播系数(2 跳内沿边权衰减�
 PROP_HOPS = 2                   # 相关度传播最大跳数
 PRIOR_MAX = 0.3                 # 热度先验上限: prior ∈ [1, 1.3], 只做同分 tie-break, 不跨级压强匹配
 NOVELTY_DISCOUNT = 0.55         # 接力棒上一轮展示节点的短期折扣(软降权, 非硬排除)
+ANCESTOR_INHERIT = 0.5          # 树形上下文软继承: 子节点自身有命中时, 继承祖先命中的未覆盖角度
+ANCESTOR_DECAY = 0.7            # 祖先继承每往上多一层衰减系数(父 0.5 / 祖父 0.35 / ...)
 LEAF_SIBLING_DEPTH = 3          # 自动挂载: 最相近节点是此深度及以下的叶子时, 改挂为它的兄弟
 MAX_PARENT_DEPTH = 3            # 自动挂载点的最大深度(root 子节点深度=1)
 PARENT_HEAD_W = 0.6             # 自动挂载: 标题/关键词 2-gram 重合权重
@@ -1129,10 +1132,15 @@ def _propagate(data, ms_map, alpha=PROP_ALPHA, hops=PROP_HOPS):
             if cur[src] <= 0:
                 continue
             prev_src = came_from.get(src)
-            for nb, w in graph.get(src, {}).items():
+            nbs = graph.get(src, {})
+            if not nbs:
+                continue
+            # Hub 度数阻尼(对齐 PPR): 1~2 条边的专精节点不打折, 高连接数 hub 平滑衰减防过度广播
+            deg_damp = 1.0 / math.sqrt(max(1.0, len(nbs) / 2.0))
+            for nb, w in nbs.items():
                 if nb not in r or nb == prev_src:
                     continue
-                delta = alpha * (w / (w + 2.0)) * cur[src]
+                delta = alpha * deg_damp * (w / (w + 2.0)) * cur[src]
                 if nb not in nxt or delta > nxt[nb][0]:
                     nxt[nb] = (delta, "%s→%s" % (src, nb), src)
         if not nxt:
@@ -1146,9 +1154,23 @@ def _propagate(data, ms_map, alpha=PROP_ALPHA, hops=PROP_HOPS):
     return r, why
 
 
+def _angle_idf_weights(per, n_angles, n_docs):
+    """多词查询轻量 BM25-IDF 权重: 稀缺术语权重 > 泛词, 归一化后钳位到 [0.7, 1.3]; 单词或极小树保持 1.0。"""
+    if n_angles < 2 or n_docs < 6:
+        return [1.0] * n_angles
+    raw = []
+    for i in range(n_angles):
+        df = sum(1 for v in per.values() if v[i] > 0.0)
+        raw.append(math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5)))
+    mean_r = sum(raw) / float(n_angles)
+    if mean_r <= 1e-9:
+        return [1.0] * n_angles
+    return [max(0.7, min(1.3, x / mean_r)) for x in raw]
+
+
 def rank_candidates(data, root, angles, demote_ids=()):
-    """统一评分引擎: relevance(匹配+正文+传播) × prior(有界热度) × novelty(短期折扣)。
-    返回按 final 分降序的 dict 列表(ms/relevance/prior/novelty/final/tag/per_angle/body)。"""
+    """统一评分引擎: relevance(IDF匹配+祖先软继承+正文+度数阻尼传播) × prior(有界热度) × novelty(短期折扣)。
+    返回按 final 分降序的 dict 列表(ms/inherit/relevance/prior/novelty/final/tag/per_angle/body)。"""
     nodes = data.get("nodes", {})
     root_id = data.get("root", "root")
     candidates = [n for nid, n in nodes.items() if nid != root_id and n.get("status") != "archived"]
@@ -1157,12 +1179,31 @@ def rank_candidates(data, root, angles, demote_ids=()):
     per = _score_candidates(candidates, angles)
     weak_angles = [ang for i, ang in enumerate(angles) if max(v[i] for v in per.values()) < STRONG_HIT]
     body = body_hits(root, candidates, weak_angles) if weak_angles else {}
+    idf_w = _angle_idf_weights(per, len(angles), len(candidates))
+    w_per = {nid: [sc * idf_w[i] for i, sc in enumerate(scores)] for nid, scores in per.items()}
     ms_map = {}
+    inh_map = {}
     for n in candidates:
-        ms = sum(per[n["id"]])
-        if n["id"] in body:
-            ms += body[n["id"]][0]
-        ms_map[n["id"]] = ms
+        nid = n["id"]
+        own_ms = sum(w_per[nid]) + (body[nid][0] if nid in body else 0.0)
+        inh = 0.0
+        # 树形上下文软继承: 仅当子节点自身命中至少一个角度时, 继承祖先命中的未覆盖角度(保证查父总览不被未命中叶子抢位)
+        if own_ms > 0.0:
+            ancs = [a for a in ancestors(data, nid) if a in w_per]
+            if ancs:
+                for i in range(len(angles)):
+                    if w_per[nid][i] > 0.0:
+                        continue
+                    best_a = 0.0
+                    for dep, aid in enumerate(ancs):
+                        av = w_per[aid][i]
+                        if av > 0.0:
+                            cand_v = ANCESTOR_INHERIT * (ANCESTOR_DECAY ** dep) * av
+                            if cand_v > best_a:
+                                best_a = cand_v
+                    inh += best_a
+        inh_map[nid] = inh
+        ms_map[nid] = own_ms + inh
     rel_map, why = _propagate(data, ms_map)
     demote = set(demote_ids or ())
     rows = []
@@ -1180,7 +1221,7 @@ def rank_candidates(data, root, angles, demote_ids=()):
         if nid in why and ms < CORE_MIN:
             tag = ("+" + why[nid]) if tag else why[nid]
         rows.append({
-            "node": n, "ms": ms, "per_angle": per[nid],
+            "node": n, "ms": ms, "inherit": inh_map[nid], "per_angle": w_per[nid],
             "body": body[nid][0] if nid in body else 0.0,
             "body_angles": body[nid][1] if nid in body else [],
             "relevance": rel, "prior": prior, "novelty": novelty,
@@ -1191,17 +1232,30 @@ def rank_candidates(data, root, angles, demote_ids=()):
 
 
 def search_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=()):
-    """统一引擎检索(供 step.py 用): 核心 = 原始匹配达标的前 n_core;
+    """统一引擎检索(供 step.py 用): 核心 = 原始匹配达标的前 n_core(子胜父让位: 已有更末端后代入选则跳过其祖先);
     补充位 = 同一排序最高分未入选者, 若有分数接近(≥60%)的他枝节点则优先他枝保多样性。
     返回 (results, weak_flag), results = [(tag, node, detail)]。"""
     rows, _weak = rank_candidates(data, root, angles, demote_ids=demote_ids)
     if not rows:
         return [], True
-    core_rows = [r for r in rows if r["ms"] >= CORE_MIN][:n_core]
+    core_rows = []
+    picked_ancestors = set()
+    suppressed_ids = set()
+    for r in rows:
+        if r["ms"] < CORE_MIN:
+            continue
+        nid = r["node"]["id"]
+        if nid in picked_ancestors:
+            suppressed_ids.add(nid)
+            continue
+        core_rows.append(r)
+        picked_ancestors.update(ancestors(data, nid))
+        if len(core_rows) >= n_core:
+            break
     picked = [("核心", r["node"], r["tag"]) for r in core_rows]
-    picked_ids = {r["node"]["id"] for r in core_rows}
+    picked_ids = {r["node"]["id"] for r in core_rows} | suppressed_ids
     if n_extra > 0:
-        core_branches = {top_branch(data, nid) for nid in picked_ids}
+        core_branches = {top_branch(data, r["node"]["id"]) for r in core_rows}
         # 补充位策略: 默认取 final 最高未入选者; 若存在不同主干且分数≥其 60%, 优先他枝。
         # 跨枝是多样性增益而非门票——强相关冷枝(7.5)不应让位给弱传播他枝(0.96)。
         rest = [r for r in rows if r["node"]["id"] not in picked_ids]
@@ -1223,13 +1277,14 @@ def search_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=()):
 
 
 def explain_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=()):
-    """Explain recall scoring: per-angle scores, body fallback, unified
-    relevance/prior/novelty factors and final selection."""
+    """Explain recall scoring: per-angle scores, ancestor inheritance, body fallback,
+    unified relevance/prior/novelty factors and final selection."""
     ranked, weak_angles = rank_candidates(data, root, angles, demote_ids=demote_ids)
     rows = [{
         "id": r["node"]["id"],
         "title": r["node"].get("title", ""),
         "per_angle": r["per_angle"],
+        "inherit": r["inherit"],
         "body": r["body"],
         "body_angles": r["body_angles"],
         "relevance": r["relevance"],
@@ -1253,11 +1308,12 @@ def cmd_explain(a):
     print(tr(lg, "弱角度(触发正文兜底): %s", "Weak angles (body fallback): %s") % (
         ", ".join(ex["weak_angles"]) or "-"))
     for row in ex["rows"][:12]:
+        inh_s = (" inh=%.2f" % row["inherit"]) if row.get("inherit", 0.0) > 0 else ""
         print(tr(lg,
-                 "  - `%s` %s | total=%.2f | per_angle=%s | body=%.2f(%s) | rel=%.2f prior=%.2f nov=%.2f",
-                 "  - `%s` %s | total=%.2f | per_angle=%s | body=%.2f(%s) | rel=%.2f prior=%.2f nov=%.2f") % (
+                 "  - `%s` %s | total=%.2f | per_angle=%s%s | body=%.2f(%s) | rel=%.2f prior=%.2f nov=%.2f",
+                 "  - `%s` %s | total=%.2f | per_angle=%s%s | body=%.2f(%s) | rel=%.2f prior=%.2f nov=%.2f") % (
             row["id"], row["title"][:30], row["total"],
-            "/".join("%.1f" % x for x in row["per_angle"]),
+            "/".join("%.1f" % x for x in row["per_angle"]), inh_s,
             row["body"], ",".join(row["body_angles"]) or "-",
             row["relevance"], row["prior"], row["novelty"]))
     print(tr(lg, "最终入选:", "Final selection:"))
@@ -1785,9 +1841,22 @@ def self_check():
         d_sc["nodes"]["n-0009"]["assoc"] = {"n-0001": 3.0}
         res_2h, _ = search_compact(d_sc, tmp, ["链式状态机", "复现"], n_core=1, n_extra=1)
         chk(len(res_2h) == 2 and res_2h[1][1]["id"] == "n-0009", "2跳联想可达")
-        # 2跳不向源节点回弹自激
+        # 2跳不向源节点回弹自激 + Hub度数阻尼
         r_nb, why_nb = _propagate(d_sc, {"n-0003": 4.0, "n-0001": 0.0, "n-0009": 0.0})
         chk(abs(r_nb["n-0003"] - 4.0) < 1e-9 and "n-0003" not in why_nb and r_nb["n-0009"] > 0, "2跳不回弹自激")
+        # 树形祖先软继承 + 子胜父让位 + 纯父查询不误伤总览
+        d_hier = make_empty_tree()
+        d_hier["nodes"]["n-0010"] = dict(d_hier["nodes"]["root"], id="n-0010", parent="root",
+                                         title="TMCU2.5 工程总览", keywords=["TMCU2.5", "工程"],
+                                         summary="主控工程路径 D:/proj/tmcu25", pin=False, score=30, assoc={})
+        d_hier["nodes"]["n-0011"] = dict(d_hier["nodes"]["root"], id="n-0011", parent="n-0010",
+                                         title="CAN故障500ms保持", keywords=["CAN", "故障", "500ms"],
+                                         summary="故障信号保持下限500ms防抖动", pin=False, score=0, assoc={})
+        r_leaf, _ = search_compact(d_hier, tmp, ["TMCU2.5", "CAN"], n_core=3, n_extra=1)
+        leaf_ids = [n["id"] for _, n, _ in r_leaf]
+        chk(leaf_ids == ["n-0011"], "树形软继承冷叶胜高热父且父让位")
+        r_par, _ = search_compact(d_hier, tmp, ["TMCU2.5"], n_core=3, n_extra=1)
+        chk([n["id"] for _, n, _ in r_par] == ["n-0010"], "纯查父主题返回总览")
 
         # 整理提示: 人为把新增数推到阈值
         data2 = load_tree(tmp)
