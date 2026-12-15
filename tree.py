@@ -373,20 +373,29 @@ def log_event(ev, root=None):
         _stderr_warn("⚠ events.jsonl append failed: %s" % e)
 
 
-def read_events(root=None):
+def read_events(root=None, include_archives=False):
+    """读取 events.jsonl(可选含轮转归档, 按时间序拼接); 损坏行跳过。"""
     p = paths(root)
-    if not os.path.isfile(p["events"]):
-        return []
+    files = []
+    if include_archives and os.path.isdir(p["mem"]):
+        files += [os.path.join(p["mem"], f) for f in sorted(os.listdir(p["mem"]))
+                  if re.fullmatch(r"events-\d{8}-\d{6}\.jsonl", f)]
+    if os.path.isfile(p["events"]):
+        files.append(p["events"])
     out = []
-    with io.open(p["events"], "r", encoding="utf-8", errors="replace") as f:
-        for ln in f:
-            ln = ln.strip()
-            if not ln:
-                continue
-            try:
-                out.append(json.loads(ln))
-            except ValueError:
-                continue
+    for fp in files:
+        try:
+            with io.open(fp, "r", encoding="utf-8", errors="replace") as f:
+                for ln in f:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        out.append(json.loads(ln))
+                    except ValueError:
+                        continue
+        except OSError:
+            continue
     return out
 
 
@@ -1012,8 +1021,11 @@ def _score_candidates(candidates, angles):
             if s == 0.0 and ang_toks:
                 if n_toks is None:
                     n_toks = tokenize(title + " " + " ".join(kws) + " " + summ)
-                ov = len(ang_toks & n_toks)
-                if ov > 0:
+                hit_toks = ang_toks & n_toks
+                ov = len(hit_toks)
+                # 兜底门槛: 命中 token 须覆盖角度的大半, 且至少一个长 token 命中,
+                # 防 zzzzqqqq 之类生造词靠单个 2-gram 在长摘要里假命中
+                if ov and ov * 2 >= len(ang_toks) and any(len(t) >= 4 for t in hit_toks):
                     s += min(1.8, ov * 0.6)
             scores.append(s)
         per[n["id"]] = scores
@@ -1048,25 +1060,42 @@ def _local_ref_path(root, r):
     return ""
 
 
+_BODY_CACHE = {}   # {(path, mtime_ns, size): text} 进程内缓存, MCP 长驻进程受益; 上限防膨胀
+_BODY_CACHE_MAX = 64
+
+
+def _body_text(full):
+    try:
+        st = os.stat(full)
+        key = (full, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return ""
+    if key in _BODY_CACHE:
+        return _BODY_CACHE[key]
+    try:
+        with io.open(full, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read().lower()
+    except OSError:
+        return ""
+    if len(_BODY_CACHE) >= _BODY_CACHE_MAX:
+        _BODY_CACHE.clear()
+    _BODY_CACHE[key] = text
+    return text
+
+
 def body_hits(root, cand_nodes, angles):
     """正文兜底: 扫描节点 refs 指向的本地文件, 只返回 {节点id: (分数, 命中角度)}, 永不返回正文。"""
     angles = [a.lower() for a in angles if len(a.strip()) >= 2]
     if not angles:
         return {}
-    cache, out = {}, {}
+    out = {}
     for n in cand_nodes:
         sc, hit = 0.0, []
         for r in n.get("refs") or []:
             full = _local_ref_path(root, r)
             if not full:
                 continue
-            if full not in cache:
-                try:
-                    with io.open(full, "r", encoding="utf-8", errors="replace") as f:
-                        cache[full] = f.read().lower()
-                except OSError:
-                    cache[full] = ""
-            text = cache[full]
+            text = _body_text(full)
             for ang in angles:
                 c = _count_angle(text, ang)
                 if c:
@@ -1272,6 +1301,29 @@ def cmd_explain(a):
     for kind, n, detail in ex["results"]:
         print("  - [%s] `%s` %s | %s" % (kind, n["id"], n.get("title", "")[:30], detail))
     return 0
+
+
+def nearest_titles(data, angles, top_k=3):
+    """空结果兜底: 按词袋重合取最接近的候选标题帮用户改词;
+    零重合时按热度取最近活跃标题, 保证空结果永远有可行动的线索。"""
+    nodes = data.get("nodes", {})
+    root_id = data.get("root", "root")
+    q_toks = set()
+    for ang in angles or []:
+        q_toks |= tokenize(ang.lower())
+    rows = []
+    for nid, n in nodes.items():
+        if nid == root_id or n.get("status") == "archived":
+            continue
+        ov = len(q_toks & node_tokens(n)) if q_toks else 0
+        rows.append((ov, int(n.get("score", 0)), nid, n.get("title") or ""))
+    if not rows:
+        return []
+    if any(r[0] > 0 for r in rows):
+        rows.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    else:
+        rows.sort(key=lambda x: (-x[1], x[2]))
+    return [(nid, title) for _, _, nid, title in rows[:top_k]]
 
 
 def cmd_query(a):

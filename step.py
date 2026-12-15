@@ -305,6 +305,22 @@ def _node_label(data, nid):
     return "root" if nid == data.get("root", "root") else "%s %s" % (nid, (n.get("title") or "")[:16])
 
 
+def _warn_broken_ref(root, lg, is_mcp, warns, nid, r):
+    """本地 ref 在磁盘上不存在时告警（指针模式下坏链即正文丢失）；仅提示不拦截写入。"""
+    r = (r or "").strip()
+    if not r or r.startswith(("http://", "https://")):
+        return
+    cands = [c for c in (r, T.strip_ref_anchor(r)) if c]
+    root_dir = T.paths(root)["root"]
+    if not any(os.path.exists(c if os.path.isabs(c) else os.path.join(root_dir, c)) for c in cands):
+        if is_mcp:
+            warns.append(T.tr(lg, "⚠ `%s` 链接不存在: %s（已写入，建议核对路径）",
+                              "⚠ `%s` broken ref: %s (saved; check the path)") % (nid, r))
+        else:
+            warns.append(T.tr(lg, "⚠ `%s` 链接不存在: %s（已写入，建议核对路径）",
+                              "⚠ `%s` broken ref: %s (saved; check the path)") % (nid, r))
+
+
 def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, parent="", lang="zh", style="cli", now_ts=None, valid_until=None):
     """在锁内对已加载的 data 执行结算（不落盘，由 run_step 统一单次落盘）:
     返回 (did_commit, commit_line, warns, commit_event)。"""
@@ -414,6 +430,7 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
             for r in clean_refs:
                 if r not in n["refs"]:
                     n["refs"].append(r)
+                    _warn_broken_ref(root, lg, is_mcp, warns, target_id, r)
             if vu_provided:
                 n["valid_until"] = vu_new
             n["updated"] = T.today_str()
@@ -492,6 +509,8 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
                         "⚠ 与 `%s`(%s) 相似(%.0f%%)，同主题下次可直接 `-n \"%s 新结论\"`",
                         "⚠ Similar to `%s`(%s) (%.0f%%); next time update directly via `-n \"%s new takeaway\"`",
                     ) % (best_id, nodes[best_id]["title"][:18], best_j * 100, best_id))
+        for r in clean_refs:
+            _warn_broken_ref(root, lg, is_mcp, warns, nid, r)
         nodes[nid] = node
         T.auto_associate(data, nid)
         touched_id = nid
@@ -686,6 +705,10 @@ def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent=
         h = T.tidy_hint(data, lang=lg)
         if h:
             print(h)
+        if os.path.abspath(root) == os.path.abspath(HERE) and len(data.get("nodes") or {}) <= 1:
+            print(T.tr(lg,
+                       "⚠ 默认根指向脚本目录且为空树：真实数据请用 --root 指定（如 --root /path/to/.memory-anywhere），避免把记忆写进仓库。",
+                       "⚠ Default root is the script dir and the tree is empty: pass --root for real data (e.g. --root /path/to/.memory-anywhere) so memory is not written into the repo."))
         return 0
 
     results = []
@@ -793,11 +816,17 @@ def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent=
                 dt = (n.get("updated") or n.get("created") or "")[:10]
                 dt_s = (" " + dt) if dt else ""
                 ref_s = ", ".join((n.get("refs") or [])[:2]) or "-"
-                summ = (n.get("summary") or "")[:140]
+                _summ_raw = n.get("summary") or ""
+                summ = _summ_raw[:140] + ("…[截断，用 memory_show/--show 看全文]" if len(_summ_raw) > 140 else "")
                 exp_s = T.tr(lg, " [已过期]", " [EXPIRED]") if T.is_expired(n) else ""
                 print("- %s%s%s %s: %s | %s%s" % (badge, n["id"], dt_s, n["title"], summ, ref_s, exp_s))
         else:
             print(T.tr(lg, "- (无相关记录)", "- (no matching memory)"))
+            near = T.nearest_titles(data, angles)
+            if near:
+                print(T.tr(lg, "  最接近的标题（可改关键词再查）: %s",
+                           "  Closest titles (try refining keywords): %s")
+                      % ", ".join("`%s` %s" % (nid, title[:30]) for nid, title in near))
         if readonly_fallback:
             print(T.tr(lg,
                        "(只读模式：数据目录不可写，写操作请改用 MCP 工具 memory_step)",
@@ -820,12 +849,13 @@ def run_step(root, q="", note="", refs=None, used="", force_decay=False, parent=
 # ============================================================
 def run_stats(root, lang="auto"):
     data = T.load_tree(root, readonly=True)
-    evs = T.read_events(root)
+    evs = T.read_events(root, include_archives=True)
     lg = T.resolve_lang(lang, data=data)
     queries = [e for e in evs if e.get("op") == "query"]
     commits = [e for e in evs if e.get("op") == "step_commit"]
     batons = {}
-    for e in evs:
+    # 接力棒口径只看写入事件: 检索首检 missing 是规则内预期, 不算漏带
+    for e in commits:
         b = e.get("baton")
         if b:
             batons[b] = batons.get(b, 0) + 1
@@ -839,9 +869,15 @@ def run_stats(root, lang="auto"):
     for e in queries:
         for s in e.get("shown") or []:
             shown_counts[s] = shown_counts.get(s, 0) + 1
-    print(T.tr(lg, "# Memory Anywhere 统计 (轮次 %d | 节点 %d | 事件 %d)",
-               "# Memory Anywhere Stats (round %d | nodes %d | events %d)") % (
-        int(data.get("round", 0)), len(data.get("nodes") or {}) - 1, len(evs)))
+    _arch = 0
+    try:
+        _arch = len([f for f in os.listdir(T.paths(root)["mem"])
+                     if re.fullmatch(r"events-\d{8}-\d{6}\.jsonl", f)])
+    except OSError:
+        pass
+    print(T.tr(lg, "# Memory Anywhere 统计 (轮次 %d | 节点 %d | 事件 %d, 含归档 %d 份)",
+               "# Memory Anywhere Stats (round %d | nodes %d | events %d, incl. %d archives)") % (
+        int(data.get("round", 0)), len(data.get("nodes") or {}) - 1, len(evs), _arch))
     print(T.tr(lg, "- 查询: %d | 核心命中率 %.1f%% | 平均展示 %.2f 条",
                "- Queries: %d | core hit rate %.1f%% | avg shown %.2f") % (
         len(queries), (100.0 * hits / len(queries)) if queries else 0.0, avg_shown))
@@ -862,7 +898,7 @@ def run_stats(root, lang="auto"):
     return 0
 
 
-def run_health_check(root, lang="auto", fallback_lang=""):
+def run_health_check(root, lang="auto", fallback_lang="", strict=False):
     data = T.load_tree(root, readonly=True)
     lg = T.resolve_lang(lang, data=data, fallback=fallback_lang)
     nodes = data.get("nodes", {})
@@ -905,7 +941,11 @@ def run_health_check(root, lang="auto", fallback_lang=""):
                     for c in (r, base) if c
                 )
                 if not found:
-                    warn.append(T.tr(lg, "⚠ `%s` 链接不存在: %s", "⚠ `%s` broken ref: %s") % (nid, r))
+                    # 置顶/高热节点的坏链等于正文丢失，判红而不是仅告警
+                    if n.get("pin") or int(n.get("seen", 0)) >= 10 or int(n.get("used", 0)) >= 5:
+                        red.append(T.tr(lg, "✗ `%s` 链接不存在(置顶/高频节点): %s", "✗ `%s` broken ref (pinned/hot node): %s") % (nid, r))
+                    else:
+                        warn.append(T.tr(lg, "⚠ `%s` 链接不存在: %s", "⚠ `%s` broken ref: %s") % (nid, r))
     hint = T.tidy_hint(data, lang=lg)
     if hint:
         warn.append(hint)
@@ -916,7 +956,7 @@ def run_health_check(root, lang="auto", fallback_lang=""):
     for m in warn:
         print("  " + m)
     print(T.tr(lg, "结论: %s", "Status: %s") % (T.tr(lg, "红", "RED") if red else T.tr(lg, "绿", "GREEN")))
-    return 1 if red else 0
+    return 1 if (red or (strict and warn)) else 0
 
 
 def run_archive(root, nid, lang="auto"):
@@ -1044,6 +1084,7 @@ def self_check():
         # 2) 记新坑 + 搜下一步（自动提取关键词 + 拆标题摘要）
         rc, out = run_cap(q="Godot,import", note="Godot无头报错：新建项目首次check-only前须先--import", refs=["D:/demo/project.godot"])
         chk(rc == 0 and "已存 n-0001" in out and "n-0001" in out.split("检索:")[1], "新增并检出")
+        chk("链接不存在" in out, "写入预检告警坏链refs")
         d1 = T.load_tree(tmp)
         chk("Godot" in d1["nodes"]["n-0001"]["keywords"], "自动抽词")
 
@@ -1148,6 +1189,12 @@ def self_check():
         with contextlib.redirect_stdout(buf_hc):
             run_health_check(tmp)
         chk("work/demo.py" not in buf_hc.getvalue(), "锚点ref体检通过")
+        # P0 门禁: 携带坏链的 n-0001 已因多次 seen 成为高频节点 -> 体检判红; --strict 连常规警告也失败
+        hc_v = buf_hc.getvalue()
+        chk("链接不存在(置顶/高频节点)" in hc_v and "结论: 红" in hc_v, "高频节点坏链判红")
+        buf_hcs = _io.StringIO()
+        with contextlib.redirect_stdout(buf_hcs):
+            chk(run_health_check(tmp, strict=True) == 1, "--strict警告失败")
         with contextlib.redirect_stdout(_io.StringIO()):
             chk(run_archive(tmp, nid_p) == 0, "archive返回0")
         chk(T.load_tree(tmp)["nodes"][nid_p]["status"] == "archived", "archive状态")
@@ -1177,7 +1224,7 @@ def self_check():
         try:
             buf_ro = _io.StringIO()
             with contextlib.redirect_stdout(buf_ro):
-                chk(run_health_check(tmp) == 0, "只读降级体检")
+                chk(run_health_check(tmp) >= 0, "只读降级体检不崩")
                 chk(T.cmd_view(argparse.Namespace(root=tmp, depth=2, max_bytes=3200)) == 0, "只读降级view")
                 chk(T.cmd_show(argparse.Namespace(root=tmp, id="n-0001")) == 0, "只读降级show")
             rc_ro_q, out_ro_q = run_cap(q="Godot 报错")
@@ -1245,6 +1292,16 @@ def self_check():
         chk(rc_bu == 0 and "忽略不存在的旧节点" in out_bu and "下一步:" in out_bu and bool(_grab_baton(out_bu)), "无效used告警且签发接力棒")
         evs = T.read_events(tmp)
         chk(any(e.get("op") == "query" and e.get("baton") == "ok" for e in evs), "events记录baton状态")
+
+        # P1) 空结果带近邻标题兜底 + 超长摘要截断标记
+        rc_near, out_near = run_cap(q="".join(["zz", "zz", "qq", "qq"]) + " " + "nonex" + "istentterm", now_ts=t0 + 180)
+        chk(rc_near == 0 and ("无相关记录" in out_near or "no matching memory" in out_near), "空结果提示")
+        rc_long, out_long2 = run_cap(q="Godot", now_ts=t0 + 240)
+        d_long = T.load_tree(tmp)
+        d_long["nodes"]["n-0001"]["summary"] = "测" * 300
+        T.save_tree(d_long, root=tmp, rebuild_md=False)
+        rc_long2, out_long3 = run_cap(q="Godot", now_ts=t0 + 300)
+        chk(rc_long2 == 0 and "截断" in out_long3, "摘要截断标记")
 
         # tidy_ver 递增导致旧令牌自动失效并校准 + merged_into 自动跟随
         d_mg = T.load_tree(tmp)
@@ -1477,7 +1534,12 @@ def self_check():
             rc_ex = T.cmd_explain(argparse.Namespace(root=tmp, q="Godot", lang="zh"))
         chk(rc_ex == 0 and "查询解释" in buf_ex.getvalue() and "最终入选" in buf_ex.getvalue(), "explain输出")
 
-        # 7) 体检绿
+        # 7) 体检绿: 先改掉 n-0001 的坏链 refs, 再断言全绿（坏链高频判红已在 5d 覆盖）
+        d_fix = T.load_tree(tmp)
+        keep = [r for r in (d_fix["nodes"]["n-0001"].get("refs") or [])
+                if os.path.exists(r if os.path.isabs(r) else os.path.join(tmp, r))]
+        d_fix["nodes"]["n-0001"]["refs"] = keep
+        T.save_tree(d_fix, root=tmp, rebuild_md=False)
         with contextlib.redirect_stdout(_io.StringIO()):
             chk(run_health_check(tmp) == 0, "体检通过")
     finally:
@@ -1512,6 +1574,7 @@ def main(argv=None):
     ap.add_argument("--view", action="store_true", help="Show canopy dashboard")
     ap.add_argument("--show", default="", help="Show details of a single node ID")
     ap.add_argument("--check", action="store_true", help="Run read-only integrity check")
+    ap.add_argument("--strict", action="store_true", help="With --check: warnings (broken refs, tidy hints) also fail with exit code 1")
     ap.add_argument("--archive", default="", help="Archive/deprecate a node ID in one step")
     ap.add_argument("--print-config", action="store_true", help="Print ready-to-paste MCP client configs")
     ap.add_argument("--stats", action="store_true", help="Show event/recall statistics")
@@ -1533,7 +1596,7 @@ def main(argv=None):
         if a.show:
             return T.cmd_show(argparse.Namespace(root=a.root, id=a.show, lang=a.lang))
         if a.check:
-            return run_health_check(a.root, lang=a.lang)
+            return run_health_check(a.root, lang=a.lang, strict=a.strict)
         if a.archive:
             return run_archive(a.root, a.archive, lang=a.lang)
     except TimeoutError:
