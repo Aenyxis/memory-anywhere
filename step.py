@@ -334,16 +334,73 @@ def _parse_used(raw):
 # ============================================================
 # 3. 核心步进操作（锁内原子结算 + 精简三区检索）
 # ============================================================
-def _spill_summary(root, nid, n, old):
-    """把旧摘要追加到 work/notes/<id>.md 并挂为 ref(正文兜底仍可搜到), 返回相对路径。"""
+def _spill_summary(root, nid, n, old, heading="旧摘要"):
+    """把超长/旧摘要追加到 work/notes/<id>.md 并挂为 ref(正文兜底仍可搜到), 返回相对路径。"""
     rel = "work/notes/%s.md" % nid
     full = os.path.join(T.paths(root)["work"], "notes", nid + ".md")
     os.makedirs(os.path.dirname(full), exist_ok=True)
     with io.open(full, "a", encoding="utf-8", newline="\n") as f:
-        f.write("## %s %s 旧摘要\n\n%s\n\n" % (T.today_str(), n.get("title", ""), old))
+        f.write("## %s %s %s\n\n%s\n\n" % (T.today_str(), n.get("title", ""), heading, old))
     if rel not in n["refs"]:
         n["refs"].append(rel)
     return rel
+
+
+def _enforce_summary_hard_limit(root, lg, is_mcp, warns, nid, n):
+    """摘要超过硬限时将全文外溢到 work/notes/<id>.md 并截断，确保落盘不超限。"""
+    text = n.get("summary") or ""
+    if len(text) <= T.SUMMARY_HARD_LIMIT:
+        return False
+    rel = _spill_summary(root, nid, n, text, heading="全文")
+    n["summary"] = text[: T.SUMMARY_HARD_LIMIT - 1].rstrip() + "…"
+    if is_mcp:
+        warns.append(T.tr(
+            lg,
+            "⚠ 摘要超 %d 字硬限(%d字): 全文已移入 %s，摘要已截断；建议用 note=\"%s 1句结论\" 精简",
+            "⚠ Summary exceeded %d-char hard limit (%d chars): full text saved to %s and summary truncated; consider tightening via note=\"%s 1-sentence takeaway\"",
+        ) % (T.SUMMARY_HARD_LIMIT, len(text), rel, nid))
+    else:
+        warns.append(T.tr(
+            lg,
+            "⚠ 摘要超 %d 字硬限(%d字): 全文已移入 %s，摘要已截断；建议 -n \"%s 1句结论\" 精简",
+            "⚠ Summary exceeded %d-char hard limit (%d chars): full text saved to %s and summary truncated; consider tightening with -n \"%s 1-sentence takeaway\"",
+        ) % (T.SUMMARY_HARD_LIMIT, len(text), rel, nid))
+    return True
+
+
+def _ref_exists(root_dir, r):
+    cands = [c for c in (r, T.strip_ref_anchor(r)) if c]
+    return any(os.path.exists(c if os.path.isabs(c) else os.path.join(root_dir, c)) for c in cands)
+
+
+def _split_ref(r, root_dir):
+    """拆分误拼接的多路径 ref（如 a.c;b.c 或 a.c,b.c）；URL 或磁盘上原样存在的路径不拆。"""
+    r = (r or "").strip()
+    if not r or r.startswith(("http://", "https://")) or (";" not in r and "," not in r):
+        return [r] if r else []
+    if _ref_exists(root_dir, r):
+        return [r]
+    parts = []
+    for semi in r.split(";"):
+        semi = semi.strip()
+        if not semi:
+            continue
+        if "," in semi and not _ref_exists(root_dir, semi):
+            segs = [s.strip() for s in semi.split(",") if s.strip()]
+            if len(segs) >= 2 and all(re.search(r"[/\\]|\.[A-Za-z0-9]{1,8}(?:[#:]\S*)?$", s) for s in segs):
+                parts.extend(segs)
+                continue
+        parts.append(semi)
+    return parts or [r]
+
+
+def _normalize_refs(root_dir, refs):
+    out = []
+    for raw in refs or []:
+        for r in _split_ref(raw, root_dir):
+            if r and r not in out:
+                out.append(r)
+    return out
 
 
 def _node_label(data, nid):
@@ -356,9 +413,8 @@ def _warn_broken_ref(root, lg, is_mcp, warns, nid, r):
     r = (r or "").strip()
     if not r or r.startswith(("http://", "https://")):
         return
-    cands = [c for c in (r, T.strip_ref_anchor(r)) if c]
     root_dir = T.paths(root)["root"]
-    if not any(os.path.exists(c if os.path.isabs(c) else os.path.join(root_dir, c)) for c in cands):
+    if not _ref_exists(root_dir, r):
         warns.append(T.tr(lg, "⚠ `%s` 链接不存在: %s（已写入，建议核对路径）",
                           "⚠ `%s` broken ref: %s (saved; check the path)") % (nid, r))
 
@@ -382,13 +438,18 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
         else:
             warns.append(T.tr(lg, "⚠ 忽略无效/已归档的父节点 -p %s", "⚠ Ignored invalid/archived parent -p %s") % raw_parent)
         parent = ""
-    clean_refs = [r.strip() for r in (refs or []) if r and r.strip()]
+    root_dir = T.paths(root)["root"]
+    clean_refs = _normalize_refs(root_dir, refs)
     used_arg = []
     bad_used = []
+    arch_used = []
     for raw_u in _parse_used(used_raw):
         ru, _ = _resolve_merged(nodes, raw_u, root_id)
         if ru in nodes and ru != root_id:
-            if ru not in used_arg:
+            if nodes[ru].get("status") == "archived":
+                if raw_u not in arch_used:
+                    arch_used.append(raw_u)
+            elif ru not in used_arg:
                 used_arg.append(ru)
         elif raw_u not in bad_used:
             bad_used.append(raw_u)
@@ -397,6 +458,11 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
             warns.append(T.tr(lg, "⚠ 忽略不存在的旧节点 used=%s", "⚠ Ignored missing node(s) used=%s") % ",".join(bad_used))
         else:
             warns.append(T.tr(lg, "⚠ 忽略不存在的旧节点 -u %s", "⚠ Ignored missing node(s) -u %s") % ",".join(bad_used))
+    if arch_used:
+        if is_mcp:
+            warns.append(T.tr(lg, "⚠ 忽略已归档的旧节点 used=%s", "⚠ Ignored archived node(s) used=%s") % ",".join(arch_used))
+        else:
+            warns.append(T.tr(lg, "⚠ 忽略已归档的旧节点 -u %s", "⚠ Ignored archived node(s) -u %s") % ",".join(arch_used))
 
     mode, target_id, title, summary, explicit_kws = parse_note(note_raw)
     vu_provided = valid_until is not None
@@ -418,86 +484,100 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
 
     if mode == "update" and target_id in nodes and target_id != root_id:
         n = nodes[target_id]
-        m_app = _APPEND_RE.match(summary) if summary else None
-        append_extra = m_app.group(1).strip() if m_app else ""
-        if m_app and not append_extra:
+        if n.get("status") == "archived":
             warns.append(T.tr(
                 lg,
-                "⚠ 忽略空追加标记（摘要保持不变）",
-                "⚠ Ignored empty append marker (summary unchanged)",
-            ))
-            summary = ""
-            m_app = None
-        parent_move = bool(parent and parent != n.get("parent"))
-        parent_cycle = parent_move and (parent == target_id or target_id in T.ancestors(data, parent))
-        if parent_cycle:
-            if is_mcp:
-                warns.append(T.tr(lg, "⚠ 忽略 parent=%s（会成环）", "⚠ Ignored parent=%s (would create cycle)") % parent)
-            else:
-                warns.append(T.tr(lg, "⚠ 忽略 -p %s（会成环）", "⚠ Ignored -p %s (would create cycle)") % parent)
-            parent_move = False
-        will_change_summary = bool(summary and (not m_app or not n.get("summary") or append_extra not in n["summary"]))
-        will_change = bool(will_change_summary or explicit_kws or clean_refs or parent_move or vu_provided)
-        if will_change:
-            T.record_revision(root, target_id, T.node_snapshot(n), "step_update")
-            if summary:
-                if m_app:
-                    if not n.get("summary"):
-                        n["summary"] = append_extra
-                    elif append_extra not in n["summary"]:
-                        sep = "；" if lg == "zh" else "; "
-                        merged = n["summary"].rstrip("；;。.") + sep + append_extra
-                        if len(merged) > T.SUMMARY_HARD_LIMIT:
-                            rel = _spill_summary(root, target_id, n, n["summary"])
-                            n["summary"] = append_extra
-                            if is_mcp:
-                                warns.append(T.tr(
-                                    lg,
-                                    "⚠ 追加后超 %d 字: 旧摘要已移入 %s，现摘要=本次补充；建议用 note=\"%s 综合结论\" 重写",
-                                    "⚠ Append exceeded %d chars: prior summary moved to %s, summary=new note; consider rewriting via note=\"%s consolidated takeaway\"",
-                                ) % (T.SUMMARY_HARD_LIMIT, rel, target_id))
-                            else:
-                                warns.append(T.tr(
-                                    lg,
-                                    "⚠ 追加后超 %d 字: 旧摘要已移入 %s，现摘要=本次补充；建议 -n \"%s 综合结论\" 重写",
-                                    "⚠ Append exceeded %d chars: prior summary moved to %s, summary=new note; consider rewriting with -n \"%s consolidated takeaway\"",
-                                ) % (T.SUMMARY_HARD_LIMIT, rel, target_id))
-                        else:
-                            n["summary"] = merged
-                else:
-                    n["summary"] = summary
-            if explicit_kws:
-                old_kws = [k for k in n["keywords"] if k not in explicit_kws]
-                n["keywords"] = (explicit_kws + old_kws)[: T.KW_SOFT_LIMIT]
-            for r in clean_refs:
-                if r not in n["refs"]:
-                    n["refs"].append(r)
-                    _warn_broken_ref(root, lg, is_mcp, warns, target_id, r)
-            if vu_provided:
-                n["valid_until"] = vu_new
-            n["updated"] = T.today_str()
-            touched_id = target_id
-            action_msg = T.tr(lg, "已更新 %s", "Updated %s") % target_id
-            if parent_move:
-                n["parent"] = parent
-                action_msg += T.tr(lg, " 挪到 %s", " moved to %s") % _node_label(data, parent)
-            if len(n.get("summary", "")) > T.SUMMARY_SOFT_LIMIT:
+                "⚠ 节点 `%s` 已归档，已忽略更新（如需记录请新建节点）",
+                "⚠ Node `%s` is archived; update ignored (create a new node instead)",
+            ) % target_id)
+        else:
+            m_app = _APPEND_RE.match(summary) if summary else None
+            append_extra = m_app.group(1).strip() if m_app else ""
+            if m_app and not append_extra:
+                warns.append(T.tr(
+                    lg,
+                    "⚠ 忽略空追加标记（摘要保持不变）",
+                    "⚠ Ignored empty append marker (summary unchanged)",
+                ))
+                summary = ""
+                m_app = None
+            parent_move = bool(parent and parent != n.get("parent"))
+            parent_cycle = parent_move and (parent == target_id or target_id in T.ancestors(data, parent))
+            if parent_cycle:
                 if is_mcp:
-                    warns.append(T.tr(
-                        lg,
-                        "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 refs 指向",
-                        "⚠ Summary long (%d chars > %d); store full text in a file and link via refs",
-                    ) % (len(n["summary"]), T.SUMMARY_SOFT_LIMIT))
+                    warns.append(T.tr(lg, "⚠ 忽略 parent=%s（会成环）", "⚠ Ignored parent=%s (would create cycle)") % parent)
                 else:
-                    warns.append(T.tr(
-                        lg,
-                        "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 -r 指向",
-                        "⚠ Summary long (%d chars > %d); store full text in a file and link via -r",
-                    ) % (len(n["summary"]), T.SUMMARY_SOFT_LIMIT))
+                    warns.append(T.tr(lg, "⚠ 忽略 -p %s（会成环）", "⚠ Ignored -p %s (would create cycle)") % parent)
+                parent_move = False
+            will_change_summary = bool(summary and (not m_app or not n.get("summary") or append_extra not in n["summary"]))
+            will_change = bool(will_change_summary or explicit_kws or clean_refs or parent_move or vu_provided)
+            if will_change:
+                T.record_revision(root, target_id, T.node_snapshot(n), "step_update")
+                if summary:
+                    if m_app:
+                        if not n.get("summary"):
+                            n["summary"] = append_extra
+                        elif append_extra not in n["summary"]:
+                            sep = "；" if lg == "zh" else "; "
+                            merged = n["summary"].rstrip("；;。.") + sep + append_extra
+                            if len(merged) > T.SUMMARY_HARD_LIMIT:
+                                rel = _spill_summary(root, target_id, n, n["summary"])
+                                n["summary"] = append_extra
+                                if is_mcp:
+                                    warns.append(T.tr(
+                                        lg,
+                                        "⚠ 追加后超 %d 字: 旧摘要已移入 %s，现摘要=本次补充；建议用 note=\"%s 综合结论\" 重写",
+                                        "⚠ Append exceeded %d chars: prior summary moved to %s, summary=new note; consider rewriting via note=\"%s consolidated takeaway\"",
+                                    ) % (T.SUMMARY_HARD_LIMIT, rel, target_id))
+                                else:
+                                    warns.append(T.tr(
+                                        lg,
+                                        "⚠ 追加后超 %d 字: 旧摘要已移入 %s，现摘要=本次补充；建议 -n \"%s 综合结论\" 重写",
+                                        "⚠ Append exceeded %d chars: prior summary moved to %s, summary=new note; consider rewriting with -n \"%s consolidated takeaway\"",
+                                    ) % (T.SUMMARY_HARD_LIMIT, rel, target_id))
+                            else:
+                                n["summary"] = merged
+                    else:
+                        n["summary"] = summary
+                if explicit_kws:
+                    old_kws = [k for k in n["keywords"] if k not in explicit_kws]
+                    n["keywords"] = (explicit_kws + old_kws)[: T.KW_SOFT_LIMIT]
+                for r in clean_refs:
+                    if r not in n["refs"]:
+                        n["refs"].append(r)
+                        _warn_broken_ref(root, lg, is_mcp, warns, target_id, r)
+                if vu_provided:
+                    n["valid_until"] = vu_new
+                n["updated"] = T.today_str()
+                touched_id = target_id
+                action_msg = T.tr(lg, "已更新 %s", "Updated %s") % target_id
+                if parent_move:
+                    n["parent"] = parent
+                    action_msg += T.tr(lg, " 挪到 %s", " moved to %s") % _node_label(data, parent)
+                if not _enforce_summary_hard_limit(root, lg, is_mcp, warns, target_id, n) and len(n.get("summary", "")) > T.SUMMARY_SOFT_LIMIT:
+                    if is_mcp:
+                        warns.append(T.tr(
+                            lg,
+                            "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 refs 指向",
+                            "⚠ Summary long (%d chars > %d); store full text in a file and link via refs",
+                        ) % (len(n["summary"]), T.SUMMARY_SOFT_LIMIT))
+                    else:
+                        warns.append(T.tr(
+                            lg,
+                            "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 -r 指向",
+                            "⚠ Summary long (%d chars > %d); store full text in a file and link via -r",
+                        ) % (len(n["summary"]), T.SUMMARY_SOFT_LIMIT))
     elif mode in ("add", "update"):
-        # 若 update 指向了不存在的 id，宽容降级为新增，不丢内容
+        # 若 update 指向了不存在的 id，宽容降级为新增，不丢内容（剥离追加标记避免污染标题）
         if mode == "update":
-            title = summary[:24].strip() or target_id
+            m_app = _APPEND_RE.match(summary) if summary else None
+            if m_app and m_app.group(1).strip():
+                summary = m_app.group(1).strip()
+            p_mode, _, p_title, p_sum, _ = parse_note(summary)
+            if p_mode == "add" and p_title:
+                title, summary = p_title, p_sum
+            else:
+                title = summary[:24].strip() or target_id
         kws = explicit_kws or T.extract_keywords(title, summary)
         par = parent or T.suggest_parent(data, title, kws, summary, hint_ids=used_arg)
         nid = "n-%04d" % int(data.get("next_id", 1))
@@ -563,19 +643,19 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
         else:
             reparent_hint = T.tr(lg, '; 改父用 -n "%s" -p <id>', '; fix parent via -n "%s" -p <id>') % nid
         action_msg = T.tr(lg, "已存 %s (父:%s%s)", "Saved %s (parent:%s%s)") % (nid, _node_label(data, par), reparent_hint)
-        if len(summary) > T.SUMMARY_SOFT_LIMIT:
+        if not _enforce_summary_hard_limit(root, lg, is_mcp, warns, nid, node) and len(node.get("summary", "")) > T.SUMMARY_SOFT_LIMIT:
             if is_mcp:
                 warns.append(T.tr(
                     lg,
                     "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 refs 指向",
                     "⚠ Summary long (%d chars > %d); store full text in a file and link via refs",
-                ) % (len(summary), T.SUMMARY_SOFT_LIMIT))
+                ) % (len(node["summary"]), T.SUMMARY_SOFT_LIMIT))
             else:
                 warns.append(T.tr(
                     lg,
                     "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 -r 指向",
                     "⚠ Summary long (%d chars > %d); store full text in a file and link via -r",
-                ) % (len(summary), T.SUMMARY_SOFT_LIMIT))
+                ) % (len(node["summary"]), T.SUMMARY_SOFT_LIMIT))
 
     all_used = []
     for x in used_arg + ([touched_id] if touched_id else []):
@@ -988,20 +1068,16 @@ def run_health_check(root, lang="auto", fallback_lang="", strict=False):
             if n.get("status") != "archived":
                 if n.get("valid_until") and T.is_expired(n):
                     warn.append(T.tr(lg, "⚠ `%s` 已过期 (valid_until %s)", "⚠ `%s` expired (valid_until %s)") % (nid, n["valid_until"]))
-                for r in n.get("refs") or []:
-                    if r.startswith(("http://", "https://")):
-                        continue
-                    base = T.strip_ref_anchor(r)
-                    found = any(
-                        os.path.exists(c if os.path.isabs(c) else os.path.join(root_dir, c))
-                        for c in (r, base) if c
-                    )
-                    if not found:
-                        # 置顶/高热节点的坏链等于正文丢失，判红而不是仅告警
-                        if n.get("pin") or int(n.get("seen", 0)) >= 10 or int(n.get("used", 0)) >= 5:
-                            red.append(T.tr(lg, "✗ `%s` 链接不存在(置顶/高频节点): %s", "✗ `%s` broken ref (pinned/hot node): %s") % (nid, r))
-                        else:
-                            warn.append(T.tr(lg, "⚠ `%s` 链接不存在: %s", "⚠ `%s` broken ref: %s") % (nid, r))
+                for raw_r in n.get("refs") or []:
+                    for r in _split_ref(raw_r, root_dir):
+                        if r.startswith(("http://", "https://")):
+                            continue
+                        if not _ref_exists(root_dir, r):
+                            # 置顶/高热节点的坏链等于正文丢失，判红而不是仅告警
+                            if n.get("pin") or int(n.get("seen", 0)) >= 10 or int(n.get("used", 0)) >= 5:
+                                red.append(T.tr(lg, "✗ `%s` 链接不存在(置顶/高频节点): %s", "✗ `%s` broken ref (pinned/hot node): %s") % (nid, r))
+                            else:
+                                warn.append(T.tr(lg, "⚠ `%s` 链接不存在: %s", "⚠ `%s` broken ref: %s") % (nid, r))
     hint = T.tidy_hint(data, lang=lg)
     if hint:
         warn.append(hint)
@@ -1609,6 +1685,38 @@ def self_check():
             chk(run_health_check(tmp, strict=True) == 0, "已归档高频坏链不判红")
         d_fix["nodes"].pop("n-0999", None)
         T.save_tree(d_fix, root=tmp, rebuild_md=False)
+        # 8) 新增/覆盖300字硬限外溢 + 多路径ref拆分 + 归档节点拒绝加分/更新 + 降级新增去追加标记
+        f_a = os.path.join(tmp, "work", "ref_a.c")
+        f_b = os.path.join(tmp, "work", "ref_b.c")
+        os.makedirs(os.path.dirname(f_a), exist_ok=True)
+        for fp in (f_a, f_b):
+            with io.open(fp, "w", encoding="utf-8") as f:
+                f.write("int ok = 1;\n")
+        rc_hl, out_hl = run_cap(note="超长新增测试：" + ("长" * 350), refs=[f_a + "," + f_b, f_a + ";" + f_b], lang="zh")
+        d_hl = T.load_tree(tmp)
+        nid_hl = [k for k, v in d_hl["nodes"].items() if v.get("title") == "超长新增测试"][0]
+        n_hl = d_hl["nodes"][nid_hl]
+        note_hl = os.path.join(tmp, "work", "notes", nid_hl + ".md")
+        chk(rc_hl == 0 and len(n_hl["summary"]) <= T.SUMMARY_HARD_LIMIT and os.path.isfile(note_hl)
+            and ("work/notes/%s.md" % nid_hl) in n_hl["refs"] and "硬限" in out_hl, "新增超300字硬限外溢")
+        chk(f_a in n_hl["refs"] and f_b in n_hl["refs"] and all(("," not in r and ";" not in r) for r in n_hl["refs"]), "多路径ref拆分去重")
+        rc_hu, out_hu = run_cap(note="%s %s" % (nid_hl, "改" * 340), lang="zh")
+        n_hu = T.load_tree(tmp)["nodes"][nid_hl]
+        chk(rc_hu == 0 and len(n_hu["summary"]) <= T.SUMMARY_HARD_LIMIT and "硬限" in out_hu, "覆盖更新超300字硬限外溢")
+        # 归档节点拒绝 -u 加分与 -n 更新
+        with contextlib.redirect_stdout(_io.StringIO()):
+            run_archive(tmp, nid_hl, lang="zh")
+        n_arch0 = T.load_tree(tmp)["nodes"][nid_hl]
+        sc0, us0, sum0 = n_arch0["score"], n_arch0["used"], n_arch0["summary"]
+        rc_au, out_au = run_cap(used=nid_hl, lang="zh")
+        rc_an, out_an = run_cap(note="%s 试图改写已归档" % nid_hl, lang="zh")
+        n_arch1 = T.load_tree(tmp)["nodes"][nid_hl]
+        chk(rc_au == 0 and "已归档" in out_au and rc_an == 0 and "已归档" in out_an
+            and n_arch1["score"] == sc0 and n_arch1["used"] == us0 and n_arch1["summary"] == sum0, "归档节点拒绝加分与改写")
+        # 降级新增剥离追加标记
+        rc_fb, _ = run_cap(note="n-9999 补充：降级测试", lang="zh")
+        n_fb = [v for v in T.load_tree(tmp)["nodes"].values() if v.get("summary") == "降级测试"]
+        chk(rc_fb == 0 and len(n_fb) == 1 and n_fb[0]["title"] == "降级测试", "降级新增剥离追加标记")
         with contextlib.redirect_stdout(_io.StringIO()):
             chk(run_health_check(tmp) == 0, "体检通过")
     finally:

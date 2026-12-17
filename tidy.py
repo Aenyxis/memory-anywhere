@@ -294,6 +294,23 @@ def analyze(data):
             inter = len(a & b)
             if inter * (1.0 + DUP_JACCARD) >= DUP_JACCARD * (la + lb):
                 rep["dup"].append((nid, other, inter / float(la + lb - inter)))
+    # 补漏：标题完全相同（忽略大小写与首尾空白）的活跃节点必列为重复候选
+    seen_pairs = {(min(a, b), max(a, b)) for a, b, _ in rep["dup"]}
+    by_title = {}
+    for nid, n in live.items():
+        tk = (n.get("title") or "").strip().lower()
+        if len(tk) >= 2:
+            by_title.setdefault(tk, []).append(nid)
+    for grp in by_title.values():
+        if len(grp) < 2:
+            continue
+        grp.sort()
+        for i in range(len(grp)):
+            for j in range(i + 1, len(grp)):
+                pair = (grp[i], grp[j])
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    rep["dup"].append((pair[0], pair[1], 1.0))
     rep["dup"].sort(key=lambda x: (-x[2], x[0], x[1]))
 
     # 4. 挂错候选: 联想邻居多数在另一主干
@@ -501,6 +518,8 @@ def self_check():
             kids.append(new_node(data, br_a, "战斗子项%d" % i, kw, "子项%d说明" % i))
         dup1 = new_node(data, br_b, "噪声鼓包络切打击感", ["噪声", "鼓"], "短包络切出打击感")
         dup2 = new_node(data, br_b, "噪声鼓包络切出打击感", ["噪声", "鼓"], "短包络切出打击感")
+        dup3 = new_node(data, br_b, "同题异文重复测试", ["甲词", "乙词"], "第一份完全不同的摘要描述内容")
+        dup4 = new_node(data, br_b, "同题异文重复测试", ["丙词", "丁词"], "第二份截然迥异的总结文本记录")
         # 挂错: 音频下的节点, 联想邻居全在战斗主干
         wrong = new_node(data, br_b, "受击停顿", ["顿帧"], "命中瞬间停顿")
         for x in kids[:3]:
@@ -523,6 +542,7 @@ def self_check():
 
         rep = analyze(data)
         chk(any({a, b} == {dup1, dup2} for a, b, _ in rep["dup"]), "重复识别")
+        chk(any({a, b} == {dup3, dup4} for a, b, _ in rep["dup"]), "同标题异摘要重复识别")
         chk(any(m[0] == wrong and m[2] == br_a for m in rep["misplaced"]), "挂错识别")
         chk(all(m[0] != cont for m in rep["misplaced"]), "同名延续不误报挂错")
         chk([d[0] for d in rep["deep"]] == [chain[-2]] and rep["deep"][0][2] == br_b, "过深链识别")
