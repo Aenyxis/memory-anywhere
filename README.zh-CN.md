@@ -6,7 +6,7 @@
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](#快速上手)
 [![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](#为什么做-memory-anywhere)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
 > **纯 Python 3 标准库、零第三方依赖、零客户端 Hook**，不 `pip install`、不起向量库、不调 Embedding API；**所有数据只保存在本机磁盘，不发起任何网络请求**。  
 > **已实测客户端**：**Claude Code、DeepSeek Harness (`dsh`)、Antigravity、千问 QwenWork、WorkBuddy、Gemini CLI**。  
@@ -351,4 +351,4 @@ final(u) = relevance(u) × prior(u) × novelty(u)
 
 ## License
 
-[MIT](LICENSE)
+[MIT + No Capture License (MITNC-1.1)](LICENSE) — 源码可用协议（`LicenseRef-MITNC-1.1`，非 OSI 开源许可证）。

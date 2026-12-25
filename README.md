@@ -6,7 +6,7 @@
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](#quick-start)
 [![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](#why-memory-anywhere)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
 > Share one lightweight local memory tree across AI coding agents with a shell or stdio MCP — **no `pip install`, no vector DB, no embedding API, no client hooks, no network calls: all data stays on your own disk**.  
 > **Tested on**: **Claude Code, DeepSeek Harness (`dsh`), Antigravity, QwenWork, WorkBuddy, Gemini CLI**.  
@@ -350,4 +350,4 @@ Issues and PRs are welcome. Before submitting, run the same checks as CI: `pytho
 
 ## License
 
-[MIT](LICENSE)
+[MIT + No Capture License (MITNC-1.1)](LICENSE) — Source-Available License (`LicenseRef-MITNC-1.1`, not OSI Open Source).
