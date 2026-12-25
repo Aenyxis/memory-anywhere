@@ -4,8 +4,8 @@ description: >-
   Use when calling the local Memory Anywhere cross-client memory tree
   (`step.py` or MCP `memory_step`) to recall past cross-project lessons,
   paths, or constraints, or to commit reusable conclusions. Trigger on
-  explicit mentions of memory-anywhere / 记忆树, or before/after non-trivial
-  cross-project tasks.
+  explicit mentions of memory-anywhere / 记忆树, or at the start, verified
+  milestones, and topic switches of non-trivial tasks.
 ---
 
 # Memory Anywhere Stepper Skill
@@ -46,7 +46,7 @@ python "<MEMORY_ANYWHERE_DIR>/step.py" --tidy [--apply | undo]
 
 ## Boundaries
 
-- Store **cross-client / cross-project reusable** takeaways **immediately in the turn they emerge**: (1) root causes & pitfalls, (2) user preferences/habits & hard constraints, (3) recurring patterns, design trade-offs & decisions, (4) environment/config changes, and (5) reusable paths, commands & interface contracts. Never record task progress, raw logs, or chitchat.
+- **Check at each milestone** (takeaway confirmed, stage verified, or before switching sub-tasks/wrapping up) in that same turn — do not wait until session end. Pass `note` + `refs` **only** for **cross-client / cross-project reusable** takeaways: (1) root causes & pitfalls, (2) user preferences/habits & hard constraints, (3) recurring patterns, design trade-offs & decisions, (4) environment/config changes, and (5) reusable paths, commands & interface contracts. If no new reusable takeaway emerged, pass `used` and/or `query` without `note` (or skip if none apply) — never record task progress, raw logs, or chitchat.
 - Pass back the stateless `baton` (`-b` / `baton`) verbatim on subsequent calls; omit on a fresh window's first recall.
 - Keep summaries concise (1–2 sentences). Appending past 300 chars automatically moves the old summary to `work/notes/<id>.md` and links it as a `ref`; replaced summaries and merged nodes are snapshotted in `memory/revisions/<id>.jsonl` (visible in `show`).
 - Keep `query` to **2–3 concrete entity/term words** (e.g. `"project specific_term"`): avoid generic filler (`debug`, `issue`, `排查`, `问题`) that triggers noisy body fallback, and keep acronyms uppercase (`CAN`/`MCP`) while using lowercase for regular words.

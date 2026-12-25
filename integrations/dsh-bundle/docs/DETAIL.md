@@ -11,7 +11,7 @@
 ## 用法
 
 - 开场/切题：`memory_step(query="主题词 具体词")`（2–3 个具体实体/术语词，勿塞排查/问题等泛词，专有缩写保大写如 `CAN`/`MCP`；≤3 核心 + 1 跨枝/冷枝；新窗口首次调用不带 `baton`）。
-- 里程碑存档：`memory_step(note="标题：结论", refs=["路径"], used="旧id", baton="<上次返回>")`；切题加 `query`，省略 `query` 仅写入；`n-xxxx +补充` 追加、`n-xxxx 新结论` 替换；可用 `valid_until="YYYY-MM-DD"` 标注时效性结论。
+- 里程碑步进：每过里程碑（确认结论、阶段验证通过、切子任务或收尾前）当轮检视 `memory_step`——仅产出跨项目可复用结论时写 `note="标题：结论"` + `refs=["路径"]`（`n-xxxx +补充` 追加、`n-xxxx 新结论` 替换；可用 `valid_until="YYYY-MM-DD"` 标注有效期），否则仅传 `used="旧id"` 和/或 `query`（无则跳过，不记进度流水账）。
 - 维护：`memory_view(mode="view"|"check")`；仅出现 `建议整理:` 时另开会话跑 `step.py --tidy`；`step.py --stats` / `--explain-query` 可用于诊断。
 
 ## 已知边界

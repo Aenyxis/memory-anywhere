@@ -729,40 +729,40 @@ def _format_relay_footer(lg, style, alert_kind, next_step, new_baton, anchor_id,
         if style == "mcp":
             lines.append(T.tr(
                 lg,
-                '下一步: memory_step(note="标题：1句结论" 或 "%s +补充", refs=["路径"], used="%s", baton="%s") | 切题加 query',
-                'Next: memory_step(note="Title: takeaway" or "%s +extra", refs=["path"], used="%s", baton="%s") | Add query on topic switch',
+                '下一步: 里程碑/验证后 memory_step(note="标题：1句结论" 或 "%s +补充", refs=["路径"], used="%s", baton="%s") | 无新结论仅传 used/query',
+                'Next: at milestone/verified stage call memory_step(note="Title: takeaway" or "%s +extra", refs=["path"], used="%s", baton="%s") | else used/query only',
             ) % (aid, aid, new_baton))
         else:
             lines.append(T.tr(
                 lg,
-                '下一步: python step.py -b %s -n "标题：1句结论" -r "路径" -u "%s"（更新 "%s +补充"）| 切题加 "新话题"',
-                'Next: python step.py -b %s -n "Title: takeaway" -r "path" -u "%s" (update "%s +extra") | Add "next topic" on switch',
+                '下一步: 里程碑/验证后 python step.py -b %s -n "标题：1句结论" -r "路径" -u "%s"（更新 "%s +补充"）| 切题加 "新话题"',
+                'Next: at milestone/verified stage run python step.py -b %s -n "Title: takeaway" -r "path" -u "%s" (update "%s +extra") | Add "next topic" on switch',
             ) % (new_baton, aid, aid))
     elif has_angles:
         if style == "mcp":
             lines.append(T.tr(
                 lg,
-                '下一步: 暂无记录，得出可复用结论后 memory_step(note="标题：1句结论", refs=["路径"], baton="%s") | 切题加 query',
-                'Next: no prior memory; commit takeaway via memory_step(note="Title: takeaway", refs=["path"], baton="%s") | Add query on switch',
+                '下一步: 暂无记录，里程碑确认可复用结论后 memory_step(note="标题：1句结论", refs=["路径"], baton="%s") | 切题加 query',
+                'Next: no prior memory; at milestone with a reusable takeaway call memory_step(note="Title: takeaway", refs=["path"], baton="%s") | Add query on switch',
             ) % new_baton)
         else:
             lines.append(T.tr(
                 lg,
-                '下一步: 暂无记录，得出可复用结论后 python step.py -b %s -n "标题：1句结论" -r "路径" | 切题加 "新话题"',
-                'Next: no prior memory; commit takeaway via python step.py -b %s -n "Title: takeaway" -r "path" | Add "next topic" on switch',
+                '下一步: 暂无记录，里程碑确认可复用结论后 python step.py -b %s -n "标题：1句结论" -r "路径" | 切题加 "新话题"',
+                'Next: no prior memory; at milestone with a reusable takeaway run python step.py -b %s -n "Title: takeaway" -r "path" | Add "next topic" on switch',
             ) % new_baton)
     elif has_commit:
         if style == "mcp":
             lines.append(T.tr(
                 lg,
-                '下一步: 补充用 note="%s +..." | 切题 memory_step(query="话题词", baton="%s")',
-                'Next: append via note="%s +..." | Switch topic: memory_step(query="topic", baton="%s")',
+                '下一步: 下个里程碑补充 note="%s +..." 或仅传 used | 切题 memory_step(query="话题词", baton="%s")',
+                'Next: at next milestone append note="%s +..." or pass used | Switch topic: memory_step(query="topic", baton="%s")',
             ) % (aid, new_baton))
         else:
             lines.append(T.tr(
                 lg,
-                '下一步: 补充用 -n "%s +..." | 切题 python step.py -b %s "话题词"',
-                'Next: append via -n "%s +..." | Switch topic: python step.py -b %s "topic"',
+                '下一步: 下个里程碑补充 -n "%s +..." 或仅传 -u | 切题 python step.py -b %s "话题词"',
+                'Next: at next milestone append -n "%s +..." or pass -u | Switch topic: python step.py -b %s "topic"',
             ) % (aid, new_baton))
     else:
         if style == "mcp":

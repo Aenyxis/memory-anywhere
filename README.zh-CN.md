@@ -107,7 +107,7 @@ python step.py --root ~/.memory-anywhere "Godot 无头 报错" \
 已存 n-0001 (父:root; 改父用 -n "n-0001" -p <id>)
 检索: Godot / 无头 / 报错
 - n-0001 2026-12-15 Godot无头报错: 首次check-only前须先--import | /path/to/project.godot
-下一步: python step.py -b s2.xbew.1.b007 -n "标题：1句结论" -r "路径" -u "n-0001"（更新 "n-0001 +补充"）| 切题加 "新话题"
+下一步: 里程碑/验证后 python step.py -b s2.xbew.1.b007 -n "标题：1句结论" -r "路径" -u "n-0001"（更新 "n-0001 +补充"）| 切题加 "新话题"
 ```
 
 **CLI 与 MCP 参数对照：**
@@ -207,7 +207,7 @@ claude mcp add --scope user memory-anywhere -- python -B "/abs/path/to/memory-an
 
 ### 1. 双动作接力循环
 
-`step.py`（及 MCP `memory_step`）不再依赖“等收尾再总结”，而是收敛为两个极简原子动作：**新话题带 `query`（查）**、**每过一个里程碑当轮带 `note`（存档）**；两者同轮撞上时合为一次调用。
+`step.py`（及 MCP `memory_step`）不再依赖“等收尾再总结”，而是收敛为两个极简原子动作：**新话题带 `query`（查）**、**每过一个里程碑（确认结论、阶段验证通过、切子任务或收尾前）当轮检视并步进**——仅产出跨项目可复用结论时写 `note` + `refs`，无新结论可仅传 `used` 和/或 `query`（不凑进度日志）；存档与切题同轮撞上时合为一次调用。
 
 ```mermaid
 flowchart TD

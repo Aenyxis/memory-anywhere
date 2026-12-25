@@ -106,7 +106,7 @@ Sample output of step 2 (`auto` follows English chat; IDs and paths are illustra
 Saved n-0001 (parent:root; fix parent via -n "n-0001" -p <id>)
 Recall: Godot / headless / error
 - n-0001 2026-12-15 Godot headless error: run --import before --check-only | /path/to/project.godot
-Next: python step.py -b s2.xbew.1.b007 -n "Title: takeaway" -r "path" -u "n-0001" (update "n-0001 +extra") | Add "next topic" on switch
+Next: at milestone/verified stage run python step.py -b s2.xbew.1.b007 -n "Title: takeaway" -r "path" -u "n-0001" (update "n-0001 +extra") | Add "next topic" on switch
 ```
 
 **CLI ⇄ MCP parameter map:**
@@ -206,7 +206,7 @@ Append the 5-rule block from [GLOBAL_PROMPT.md](GLOBAL_PROMPT.md) to your client
 
 ### 1. The Two-Action Relay Loop
 
-`step.py` (and MCP `memory_step`) drops the old "wait until wrap-up" habit in favor of two simple atomic actions: **recall on a new topic (`query`)**, and **checkpoint immediately at each milestone (`note` + `refs`)** — combined into one call whenever both happen in the same turn.
+`step.py` (and MCP `memory_step`) drops the old "wait until wrap-up" habit in favor of two simple atomic actions: **recall on a new topic (`query`)**, and **evaluate a checkpoint immediately at each milestone** (takeaway confirmed, stage verified, or before switching sub-tasks/wrapping up) — pass `note` + `refs` only when a reusable takeaway emerged, else `used` and/or `query` without `note` (never log progress), combined into one call whenever both happen in the same turn.
 
 ```mermaid
 flowchart TD
