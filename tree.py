@@ -107,7 +107,7 @@ VALID_STATUS = ("todo", "doing", "done", "note", "archived")
 VALID_ORIGIN = ("self", "external", "human")
 SUMMARY_SOFT_LIMIT = 200
 SUMMARY_HARD_LIMIT = 300        # 「补充」追加后超过此长度: 旧摘要溢出到 work/notes/<id>.md, 摘要只留本次补充
-KW_SOFT_LIMIT = 12              # 单节点关键词软上限(超出提醒用 --set-kw 精简)
+KW_SOFT_LIMIT = 8               # 单节点关键词软上限(4~6 最佳, 超出 8 提醒用 --set-kw 精简)
 DUP_WARN_JACCARD = 0.45         # add 时与现有节点词袋重合达此值即软预警
 WIDE_BRANCH_LIMIT = 12          # 单个父节点直接子节点数达到即提示整理
 TIDY_NEW_NODES = 30             # 距上次整理新增节点数达到即提示整理
@@ -130,8 +130,9 @@ LEAF_SIBLING_DEPTH = 3          # 自动挂载: 最相近节点是此深度及�
 MAX_PARENT_DEPTH = 3            # 自动挂载点的最大深度(root 子节点深度=1)
 PARENT_HEAD_W = 0.6             # 自动挂载: 标题/关键词 2-gram 重合权重
 PARENT_BODY_W = 0.1             # 自动挂载: 摘要 2-gram 重合权重(弱)
-PARENT_HINT_BONUS = 3.0         # 自动挂载: 本步 -u 节点及其祖先加分
+PARENT_HINT_BONUS = 3.0         # 自动挂载: 本步 -u 节点及其祖先加分(需有语义重叠才生效)
 PARENT_MIN = 3.0                # 自动挂载最低分, 不足则挂 root 新开主题
+PARENT_MARGIN = 0.6             # 自动挂载 top1/top2 跨主干最小置信差, 过近则宁可挂 root 防误挂
 
 
 def now_iso():
@@ -153,6 +154,7 @@ def paths(root=None):
         "md": os.path.join(mem, "TREE.md"),
         "events": os.path.join(mem, "events.jsonl"),
         "revisions": os.path.join(mem, "revisions"),
+        "aliases": os.path.join(mem, "aliases.json"),
     }
 
 
@@ -596,8 +598,91 @@ def parse_list(raw):
 
 
 def parse_query(raw):
-    """检索词解析: 逗号类分隔之外再按空白切分(实测约 1/3 查询是 'docker build timeout cache' 这种空格句)。"""
-    return parse_list(re.sub(r"\s+", ",", str(raw or "").strip()))
+    """检索词解析: 兼容中英文逗号/顿号/分号/竖线与空白切分。"""
+    s = re.sub(r"[\s，、；;|｜]+", ",", str(raw or "").strip())
+    return parse_list(s)
+
+
+def _split_identifier(tok):
+    """拆分 camelCase / PascalCase / snake_case / kebab-case / 字母数字边界为小写子词。"""
+    if not tok:
+        return []
+    segs = re.split(r"[_\-\.]+", tok)
+    parts = []
+    for seg in segs:
+        if not seg:
+            continue
+        s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", seg)
+        s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", s)
+        s = re.sub(r"([A-Za-z])(\d)", r"\1 \2", s)
+        s = re.sub(r"(\d)([A-Za-z])", r"\1 \2", s)
+        for p in s.split():
+            lp = p.lower()
+            if len(lp) >= 2 and lp not in _STOP_EN:
+                parts.append(lp)
+    return parts
+
+
+def load_aliases(root):
+    """加载可选的 memory/aliases.json 同义词/别名表; 不存在或非法时静默返回 {}。
+    支持两种格式: {"RT表": ["R-T表", "热敏电阻表"]} 或 [["RT表", "R-T表", "热敏电阻表"]]。"""
+    if not root:
+        return {}
+    p = paths(root)["aliases"]
+    if not os.path.isfile(p):
+        return {}
+    try:
+        with io.open(p, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return {}
+    groups = []
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(v, list):
+                grp = [str(k).strip()] + [str(x).strip() for x in v if str(x).strip()]
+            elif isinstance(v, str) and v.strip():
+                grp = [str(k).strip(), v.strip()]
+            else:
+                continue
+            grp = [x for x in grp if x]
+            if len(grp) >= 2:
+                groups.append(grp)
+    elif isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, list):
+                grp = [str(x).strip() for x in item if str(x).strip()]
+                if len(grp) >= 2:
+                    groups.append(grp)
+    amap = {}
+    for grp in groups:
+        for term in grp:
+            lk = term.lower()
+            cur = amap.setdefault(lk, [])
+            for other in grp:
+                if other.lower() != lk and other not in cur:
+                    cur.append(other)
+    return amap
+
+
+def expand_angles(angles, aliases, max_extra=8):
+    """用别名表双向扩展查询角度（仅作用于查询侧，不污染节点关键词）。"""
+    base = list(angles or [])
+    if not base or not aliases:
+        return base
+    out = list(base)
+    seen = {a.lower() for a in out}
+    added = 0
+    for ang in base:
+        for syn in aliases.get(ang.lower(), ()):
+            ls = syn.lower()
+            if ls not in seen:
+                seen.add(ls)
+                out.append(syn)
+                added += 1
+                if added >= max_extra:
+                    return out
+    return out
 
 
 _STOP_EN = {
@@ -610,11 +695,12 @@ _STOP_EN = {
 }
 _STOP_ZH = set("的了是在和与或把被")
 _RE_ALNUM = re.compile(r"[a-z0-9_\-]{2,}")
+_RE_IDENT_RAW = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-\.]{1,}")
 _RE_CJK = re.compile(r"[\u4e00-\u9fff]")
 
 
-def extract_keywords(title, summary="", max_k=8):
-    """从标题与摘要自动提取 4~8 个核心关键词(供 step.py 免手动填 --kw)。"""
+def extract_keywords(title, summary="", max_k=6):
+    """从标题与摘要自动提取 4~6 个核心关键词(供 step.py 免手动填 --kw); 超长标识符自动拆子词。"""
     text = "%s %s" % (title or "", summary or "")
     out, seen = [], set()
 
@@ -628,9 +714,16 @@ def extract_keywords(title, summary="", max_k=8):
         seen.add(lw)
         out.append(w)
 
-    # 1) 英文/数字技术词（如 Godot, class_name, --import, Python3.12）
-    for m in re.findall(r"[A-Za-z][A-Za-z0-9_\-\.]{1,23}", text):
-        push(m)
+    # 1) 英文/数字技术词（如 Godot, class_name, --import, Python3.12）；超长标识符拆出有信息量的子词
+    for m in re.findall(r"[A-Za-z][A-Za-z0-9_\-\.]{1,}", text):
+        if len(m) <= 24:
+            push(m)
+        else:
+            for sub in _split_identifier(m):
+                if len(sub) >= 3:
+                    push(sub)
+        if len(out) >= max_k:
+            return out[:max_k]
     # 2) 中文连续短语（仅按纯虚词切分，标题优先）
     for src in (title or "", summary or ""):
         for seg in re.findall(r"[\u4e00-\u9fff]{2,}", src):
@@ -645,9 +738,15 @@ def extract_keywords(title, summary="", max_k=8):
 
 
 def tokenize(text):
-    text = (text or "").lower()
-    toks = set(_RE_ALNUM.findall(text))
-    cjk = "".join(_RE_CJK.findall(text))
+    raw = text or ""
+    low = raw.lower()
+    toks = set(_RE_ALNUM.findall(low))
+    # 保留原始大小写信息拆分 camelCase / PascalCase / snake_case / 字母数字复合标识符
+    for ident in _RE_IDENT_RAW.findall(raw):
+        if "_" in ident or "-" in ident or "." in ident or (any(c.isupper() for c in ident) and any(c.islower() for c in ident)) or (any(c.isalpha() for c in ident) and any(c.isdigit() for c in ident)):
+            for sub in _split_identifier(ident):
+                toks.add(sub)
+    cjk = "".join(_RE_CJK.findall(low))
     for i in range(len(cjk) - 1):
         toks.add(cjk[i : i + 2])
     if len(cjk) == 1:
@@ -831,32 +930,72 @@ def render_markdown(data, root=None):
 
 # ---------- 自动推荐挂载点 ----------
 def suggest_parent(data, title, keywords, summary, hint_ids=()):
-    """自动挂载点: 标题+关键词为主、摘要弱加权(长摘要碎片会把所有新节点吸到早期大节点下);
-    本步 -u 用到的节点及其祖先是最强上下文信号, 额外加分。"""
+    """自动挂载点: 标题+关键词为主(带自适应 IDF 泛词降权)、摘要弱加权;
+    本步 -u 节点及其祖先仅在存在真实语义重叠时加分(防跨主题盲目吸附);
+    top1/top2 跨主干分数过近且置信度不足时回退 root 宁缺毋滥。"""
     nodes = data.get("nodes", {})
     root_id = data.get("root", "root")
-    q_head = tokenize(title + " " + " ".join(keywords))
-    q_all = q_head | tokenize(summary)
-    kw_set = {k.lower() for k in keywords}
+    q_head = tokenize((title or "") + " " + " ".join(keywords or ()))
+    q_all = q_head | tokenize(summary or "")
+    kw_set = {k.lower() for k in (keywords or ())}
     near = set()
     for h in hint_ids or ():
         if h in nodes and h != root_id:
             near.add(h)
             near.update(ancestors(data, h))
-    best_id, best_score = root_id, 0.0
-    for nid, n in nodes.items():
-        if nid == root_id or n.get("status") == "archived":
-            continue
-        n_kws = {k.lower() for k in (n.get("keywords") or [])}
-        n_head = tokenize(n.get("title", "") + " " + " ".join(n_kws))
-        sc = (len(kw_set & n_kws) * 3.0 + len(q_head & n_head) * PARENT_HEAD_W
-              + len(q_all & tokenize(n.get("summary", ""))) * PARENT_BODY_W)
-        if nid in near:
-            sc += PARENT_HINT_BONUS
-        if sc > best_score:
-            best_score, best_id = sc, nid
+    live = [(nid, n) for nid, n in nodes.items() if nid != root_id and n.get("status") != "archived"]
+    if not live:
+        return root_id
+    # 自适应 IDF 降权: 库内高频泛词(如 sensor/CAN/故障/状态)自动降权, 减少跨模块误挂
+    head_cache = {}
+    kw_cache = {}
+    df = {}
+    for nid, n in live:
+        nk = {k.lower() for k in (n.get("keywords") or [])}
+        nh = tokenize((n.get("title") or "") + " " + " ".join(nk))
+        kw_cache[nid] = nk
+        head_cache[nid] = nh
+        for t in nh | nk:
+            df[t] = df.get(t, 0) + 1
+    n_live = len(live)
+    max_idf = math.log((n_live + 1.0) / 2.0) + 1.0
+
+    def _idf_w(tok):
+        if n_live < 6:
+            return 1.0
+        d = df.get(tok, 1)
+        if d / float(n_live) >= 0.35:
+            return 0.25
+        return max(0.35, min(1.0, (math.log((n_live + 1.0) / (d + 1.0)) + 1.0) / max_idf))
+
+    scored = []
+    for nid, n in live:
+        n_kws = kw_cache[nid]
+        n_head = head_cache[nid]
+        kw_sc = sum(3.0 * _idf_w(k) for k in (kw_set & n_kws))
+        head_sc = sum(PARENT_HEAD_W * _idf_w(t) for t in (q_head & n_head))
+        body_sc = len(q_all & tokenize(n.get("summary", ""))) * PARENT_BODY_W
+        sem_sc = kw_sc + head_sc + body_sc
+        sc = sem_sc
+        # 仅当存在明确标题/关键词重叠(或较强语义重合)时才叠加 -u 邻接加分，杜绝零重叠盲目吸附
+        if nid in near and (kw_sc > 0 or head_sc >= PARENT_HEAD_W or sem_sc >= 1.0):
+            sc += min(PARENT_HINT_BONUS, sem_sc * 1.5 + 1.0)
+        if sc > 0:
+            scored.append((sc, sem_sc, nid))
+    if not scored:
+        return root_id
+    scored.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    best_score, _best_sem, best_id = scored[0]
     if best_score < PARENT_MIN:
         return root_id
+    # 置信差检查: 若存在不同主干的次优候选与最优分数过近且未达到高置信度, 回退 root
+    if len(scored) >= 2 and best_score < PARENT_MIN * 1.5:
+        best_br = top_branch(data, best_id)
+        for sc2, _sem2, nid2 in scored[1:]:
+            if top_branch(data, nid2) != best_br:
+                if (best_score - sc2) < PARENT_MARGIN:
+                    return root_id
+                break
     # 防链表化: 最相近节点常是同会话上一条叶子, 直接挂它会一路串成 8 层深链(实测);
     # 深层叶子改挂为兄弟, 且自动挂载点不超过 MAX_PARENT_DEPTH, 更深结构留给 tidy group。
     has_kids = any(x.get("parent") == best_id and x.get("status") != "archived" for x in nodes.values())
@@ -1000,16 +1139,26 @@ def _kw_match(ang, k):
 
 
 def _score_candidates(candidates, angles):
-    """批量给候选节点按各角度打分: 预分词查询角度、每节点惰性缓存一次词袋，避免大树重复跑正则。"""
-    parsed = [(a.lower().strip(), tokenize(a)) for a in angles]
+    """批量给候选节点按各角度打分: 预分词查询角度(支持 camelCase/snake_case 复合标识符)、每节点惰性缓存一次词袋。"""
+    parsed = []
+    for a in angles:
+        raw_a = (a or "").strip()
+        ang = raw_a.lower()
+        ang_toks = tokenize(raw_a)
+        sub_toks = set(_split_identifier(raw_a)) if (raw_a and not _RE_CJK.search(raw_a)) else set()
+        is_compound = len(sub_toks) >= 2
+        parsed.append((ang, ang_toks, sub_toks, is_compound))
     per = {}
     for n in candidates:
-        title = (n.get("title") or "").lower()
-        kws = [k.lower() for k in (n.get("keywords") or [])]
-        summ = (n.get("summary") or "").lower()
+        title_raw = n.get("title") or ""
+        title = title_raw.lower()
+        kws_raw = list(n.get("keywords") or [])
+        kws = [k.lower() for k in kws_raw]
+        summ_raw = n.get("summary") or ""
+        summ = summ_raw.lower()
         n_toks = None
         scores = []
-        for ang, ang_toks in parsed:
+        for ang, ang_toks, sub_toks, is_compound in parsed:
             if not ang:
                 scores.append(0.0)
                 continue
@@ -1029,17 +1178,24 @@ def _score_candidates(candidates, angles):
                 s += 2.0
             if s == 0.0 and ang_toks:
                 if n_toks is None:
-                    n_toks = tokenize(title + " " + " ".join(kws) + " " + summ)
+                    n_toks = tokenize(title_raw + " " + " ".join(kws_raw) + " " + summ_raw)
                 hit_toks = ang_toks & n_toks
                 ov = len(hit_toks)
-                # 兜底门槛: 命中 token 须覆盖角度的大半; 英文须至少一个长 token(>=4),
-                # 纯中文因 bigram 长度固定为 2, 要求至少 2 个中文 bigram 命中(防单 2-gram 假命中)
-                has_strong_tok = (
-                    any(len(t) >= 4 for t in hit_toks)
-                    or (bool(_RE_CJK.search(ang)) and sum(1 for t in hit_toks if _RE_CJK.search(t)) >= 2)
-                )
-                if ov and ov * 2 >= len(ang_toks) and has_strong_tok:
-                    s += min(1.8, ov * 0.6)
+                # 1) 复合标识符(如 SnrCalClntTforEmCircFltSts / CDD_FH_SNR_CHILLER_REF_FLT / VBATT_Switch):
+                #    子词命中 >=2 个或命中 >=1 个长度 >=5 的专有子词即可召回(按命中子词数计分)
+                if is_compound:
+                    sub_hits = sub_toks & n_toks
+                    if len(sub_hits) >= 2 or any(len(t) >= 5 for t in sub_hits):
+                        s += min(3.2, len(sub_hits) * 1.1)
+                if s == 0.0:
+                    # 2) 常规兜底门槛: 命中 token 须覆盖角度的大半; 英文须至少一个长 token(>=4),
+                    #    纯中文因 bigram 长度固定为 2, 要求至少 2 个中文 bigram 命中(防单 2-gram 假命中)
+                    has_strong_tok = (
+                        any(len(t) >= 4 for t in hit_toks)
+                        or (bool(_RE_CJK.search(ang)) and sum(1 for t in hit_toks if _RE_CJK.search(t)) >= 2)
+                    )
+                    if ov and ov * 2 >= len(ang_toks) and has_strong_tok:
+                        s += min(1.8, ov * 0.6)
             scores.append(s)
         per[n["id"]] = scores
     return per
@@ -1270,8 +1426,9 @@ def _rank_rows(data, root, angles, demote_ids=()):
 
 def rank_candidates(data, root, angles, demote_ids=()):
     """统一评分引擎: relevance(IDF匹配+祖先软继承+正文+度数阻尼传播) × prior(有界热度) × novelty(短期折扣)。
-    返回按 final 分降序的 dict 列表(ms/raw_ms/inherit/relevance/prior/novelty/final/tag/per_angle/body)。"""
-    rows, weak_angles, _idf = _rank_rows(data, root, angles, demote_ids=demote_ids)
+    若 root 下存在 memory/aliases.json 则先做双向同义词扩展。"""
+    exp_angles = expand_angles(angles, load_aliases(root))
+    rows, weak_angles, _idf = _rank_rows(data, root, exp_angles, demote_ids=demote_ids)
     return rows, weak_angles
 
 
@@ -1326,7 +1483,7 @@ def _pick_results(data, rows, n_core=3, n_extra=1):
             cross = bool(core_branches) and top_branch(data, en["id"]) not in core_branches
             kind = "跨枝联想" if cross else ("联想" if extra["raw_ms"] < CORE_MIN else "冷枝")
             picked.append((kind, en, extra["tag"]))
-    return picked, (not core_rows)
+    return picked[: n_core + max(0, n_extra)], (not core_rows)
 
 
 def search_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=()):
@@ -1340,7 +1497,8 @@ def search_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=()):
 def explain_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=()):
     """Explain recall scoring: per-angle scores, ancestor inheritance, IDF weights, body fallback,
     unified relevance/prior/novelty factors and final selection."""
-    ranked, weak_angles, idf_w = _rank_rows(data, root, angles, demote_ids=demote_ids)
+    exp_angles = expand_angles(angles, load_aliases(root))
+    ranked, weak_angles, idf_w = _rank_rows(data, root, exp_angles, demote_ids=demote_ids)
     rows = [{
         "id": r["node"]["id"],
         "title": r["node"].get("title", ""),
@@ -1354,7 +1512,7 @@ def explain_compact(data, root, angles, n_core=3, n_extra=1, demote_ids=()):
         "total": r["final"],
     } for r in ranked]
     results, weak = _pick_results(data, ranked, n_core=n_core, n_extra=n_extra)
-    return {"angles": angles, "weak_angles": weak_angles, "idf": idf_w,
+    return {"angles": exp_angles, "weak_angles": weak_angles, "idf": idf_w,
             "rows": rows, "results": results, "weak": weak}
 
 

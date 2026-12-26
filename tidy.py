@@ -388,14 +388,23 @@ def analyze(data):
         key=lambda x: (x[1], x[0]),
     )
 
-    # 9. 过深链(v6 自动挂载会把同会话节点串成链表): 第一个超深层级的节点建议上挪到所属一级主干
+    # 9. 过深链(口径统一: depth_of(root)=0, root 子节点=1, 超过 lim=MAX_PARENT_DEPTH+1 即 depth>=5)
     lim = T.MAX_PARENT_DEPTH + 1
     rep["deep"] = []
+    deep_total = 0
+    max_depth = 0
     for nid in sorted(live):
         anc = T.ancestors(data, nid)
-        if len(anc) == lim + 1:
+        d = len(anc)
+        if d > max_depth:
+            max_depth = d
+        if d > lim:
+            deep_total += 1
+        if d == lim + 1:
             rep["deep"].append((nid, len(subtree_ids(data, nid, cmap=cmap)), anc[-2]))
     rep["deep"].sort(key=lambda x: (-x[1], x[0]))
+    rep["deep_total"] = deep_total
+    rep["max_depth"] = max_depth
     return rep
 
 
@@ -463,7 +472,11 @@ def print_report(data, rep, lang="auto"):
     for nid, vu in (rep.get("expired") or [])[:8]:
         print(T.tr(lg, "- `%s` %s: valid_until=%s（已过期，建议复核或归档）",
                    "- `%s` %s: valid_until=%s (expired; review or archive)") % (nid, t(nid), vu))
-    print(T.tr(lg, "### 过深链 (%d 个节点超过 %d 层)", "### Deep Chains (%d nodes deeper than %d)") % (len(rep.get("deep") or []), T.MAX_PARENT_DEPTH + 1))
+    print(T.tr(
+        lg,
+        "### 过深链 (%d 处待上挪，共 %d 个节点深度 > %d，root 子节点=1，最大深度 %d)",
+        "### Deep Chains (%d roots to lift, %d nodes with depth > %d, root child=1, max depth %d)",
+    ) % (len(rep.get("deep") or []), int(rep.get("deep_total", 0)), T.MAX_PARENT_DEPTH + 1, int(rep.get("max_depth", 0))))
     for nid, size, to in (rep.get("deep") or [])[:8]:
         print(T.tr(lg,
                    "- `%s` %s(子树 %d) → 按主题上挪 `python tidy.py move %s --to %s`(%s) 或 group 归拢",
@@ -472,6 +485,129 @@ def print_report(data, rep, lang="auto"):
     print(T.tr(lg,
                "\n完成 B 类后跑 `python tidy.py --apply` 收尾（会备份并标记已整理）；改坏了 `python tidy.py undo`。",
                "\nAfter Section B, finish with `python tidy.py --apply` (creates backup); rollback with `python tidy.py undo`."))
+
+
+def _ref_exists(root_dir, r):
+    cands = [c for c in (r, T.strip_ref_anchor(r)) if c]
+    return any(os.path.exists(c if os.path.isabs(c) else os.path.join(root_dir, c)) for c in cands)
+
+
+def _split_ref(r, root_dir):
+    """拆分误拼接的多路径 ref（如 a.c;b.c 或 a.c,b.c）；URL 或磁盘上原样存在的路径不拆。"""
+    r = (r or "").strip()
+    if not r or r.startswith(("http://", "https://")) or (";" not in r and "," not in r):
+        return [r] if r else []
+    if _ref_exists(root_dir, r):
+        return [r]
+    parts = []
+    for semi in r.split(";"):
+        semi = semi.strip()
+        if not semi:
+            continue
+        if "," in semi and not _ref_exists(root_dir, semi):
+            segs = [s.strip() for s in semi.split(",") if s.strip()]
+            if len(segs) >= 2 and all(re.search(r"[/\\]|\.[A-Za-z0-9]{1,8}(?:[#:]\S*)?$", s) for s in segs):
+                parts.extend(segs)
+                continue
+        parts.append(semi)
+    return parts or [r]
+
+
+def _apply_remap(ref_str, remaps):
+    norm_r = ref_str.replace("\\", "/")
+    low_r = norm_r.lower() if os.name == "nt" else norm_r
+    for old_p, new_p in remaps:
+        norm_o = old_p.replace("\\", "/").rstrip("/")
+        norm_n = new_p.replace("\\", "/").rstrip("/")
+        low_o = norm_o.lower() if os.name == "nt" else norm_o
+        if low_r == low_o or low_r.startswith(low_o + "/"):
+            return norm_n + norm_r[len(norm_o):], True
+    return ref_str, False
+
+
+def repair_refs(root, remaps=None, drop_broken=False, apply_fix=False, lang="auto"):
+    """扫描并修复存量粘连多路径 ref 与失效本地路径（默认只读，--apply 备份后落盘，可 undo 回滚）。"""
+    parsed = [(a.strip(), b.strip()) for x in (remaps or []) if "=" in x for a, b in [x.split("=", 1)] if a.strip() and b.strip()]
+
+    def _plan(data, root_dir):
+        nodes, root_id = data.get("nodes") or {}, data.get("root", "root")
+        actions, prefixes = [], {}
+        split_c = remap_c = broken_c = drop_c = 0
+        for nid in sorted(nodes):
+            n = nodes[nid]
+            if nid == root_id or n.get("status") == "archived" or not n.get("refs"):
+                continue
+            orig, new_refs, changed = list(n["refs"]), [], False
+            for raw_r in orig:
+                parts = _split_ref(raw_r, root_dir)
+                if len(parts) > 1:
+                    split_c += 1
+                    changed = True
+                for r in parts:
+                    if not r:
+                        continue
+                    if r.startswith(("http://", "https://")):
+                        if r not in new_refs:
+                            new_refs.append(r)
+                        continue
+                    cur = r
+                    if not _ref_exists(root_dir, cur) and parsed:
+                        cand, ok = _apply_remap(cur, parsed)
+                        if ok and _ref_exists(root_dir, cand):
+                            cur, remap_c, changed = cand, remap_c + 1, True
+                    if _ref_exists(root_dir, cur):
+                        if cur not in new_refs:
+                            new_refs.append(cur)
+                    else:
+                        broken_c += 1
+                        key = "/".join(cur.replace("\\", "/").split("/")[:3]) or cur
+                        prefixes[key] = prefixes.get(key, 0) + 1
+                        if drop_broken:
+                            drop_c += 1
+                            changed = True
+                        elif cur not in new_refs:
+                            new_refs.append(cur)
+            if changed and new_refs != orig:
+                actions.append((nid, orig, new_refs))
+        return {"actions": actions, "split": split_c, "remap": remap_c, "broken": broken_c, "drop": drop_c, "prefixes": prefixes}
+
+    root_dir = T.paths(root)["root"]
+    if not apply_fix:
+        data = T.load_tree(root, readonly=True)
+        lg = T.resolve_lang(lang, data=data)
+        p = _plan(data, root_dir)
+        print(T.tr(lg, "# Refs 修复预演（只读）", "# Refs Repair Dry-Run (read-only)"))
+        print(T.tr(lg, "- 粘连可拆:%d | 重映射恢复:%d | 仍失效:%d | 涉及节点:%d",
+                   "- Multi-path:%d | Remapped:%d | Still broken:%d | Nodes:%d") % (
+            p["split"], p["remap"], p["broken"], len(p["actions"])))
+        if p["prefixes"]:
+            top_p = sorted(p["prefixes"].items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+            print(T.tr(lg, "- 失效前缀 Top5: %s", "- Broken prefixes: %s") % ", ".join("%s (%d)" % kv for kv in top_p))
+        for nid, orig, new_r in p["actions"][:10]:
+            print("  - `%s`: %d -> %d refs" % (nid, len(orig), len(new_r)))
+        if p["actions"] or p["broken"]:
+            print(T.tr(lg, "执行: 加 `--apply`（自动备份可 undo）；清失效加 `--drop-broken`；迁移加 `--remap 旧=新`",
+                       "Apply: add `--apply` (auto-backup, undoable); `--drop-broken` removes dead refs; `--remap OLD=NEW`"))
+        return 0
+
+    with T.tree_lock(root):
+        data = T.load_tree(root)
+        lg = T.resolve_lang(lang, data=data)
+        p = _plan(data, root_dir)
+        if not p["actions"]:
+            print(T.tr(lg, "✓ 无需修改（仍失效 %d 条，清理加 --drop-broken）", "✓ No changes (%d broken; use --drop-broken)") % p["broken"])
+            return 0
+        bdir = backup(root)
+        for nid, _orig, new_r in p["actions"]:
+            T.record_revision(root, nid, T.node_snapshot(data["nodes"][nid]), "repair_refs")
+            data["nodes"][nid]["refs"] = new_r
+            data["nodes"][nid]["updated"] = T.today_str()
+        T.save_tree(data, root=root)
+        T.log_event({"op": "repair_refs", "nodes": len(p["actions"]), "split": p["split"], "remap": p["remap"], "dropped": p["drop"]}, root=root)
+    print(T.tr(lg, "✓ 已修复 %d 节点 refs（拆 %d | 重映射 %d | 清理 %d；备份: %s）",
+               "✓ Repaired %d node(s) (split %d | remapped %d | dropped %d; backup: %s)") % (
+        len(p["actions"]), p["split"], p["remap"], p["drop"], bdir))
+    return 0
 
 
 def apply_safe(data, rep):
@@ -644,6 +780,10 @@ def main(argv=None):
     mg.add_argument("keep")
     mg.add_argument("drop")
     sub.add_parser("undo", help="Rollback to latest backup")
+    rr = sub.add_parser("repair-refs", help="Split multi-path refs and repair/drop broken local refs")
+    rr.add_argument("--remap", action="append", default=[], help="OLD_PREFIX=NEW_PREFIX path remap (repeatable)")
+    rr.add_argument("--drop-broken", dest="drop_broken", action="store_true", help="Remove still-missing local refs")
+    rr.add_argument("--apply", dest="rr_apply", action="store_true", help="Backup and apply ref repairs")
     a = ap.parse_args(argv)
     root = a.root
     lang = a.lang
@@ -652,6 +792,8 @@ def main(argv=None):
         if a.cmd == "undo":
             with T.tree_lock(root):
                 return cmd_undo(root, lang=lang)
+        if a.cmd == "repair-refs":
+            return repair_refs(root, remaps=a.remap, drop_broken=a.drop_broken, apply_fix=(a.rr_apply or a.apply), lang=lang)
 
         if a.cmd in ("move", "group", "merge") or a.apply:
             with T.tree_lock(root):

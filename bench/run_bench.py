@@ -47,7 +47,7 @@ def _node(data, nid, title, kws, summary, parent="root", assoc=None):
 def make_fixture():
     data = T.make_empty_tree()
     data["round"] = 10
-    data["next_id"] = 12
+    data["next_id"] = 25
     _node(data, "n-0001", "Docker build cache", ["docker", "build", "cache"],
           "Prune stale layers before rebuilding images")
     _node(data, "n-0002", "Godot headless import", ["godot", "headless", "import"],
@@ -74,9 +74,33 @@ def make_fixture():
           "主控工程路径与基础构建说明")
     _node(data, "n-0013", "执行器PWM诊断", ["执行器", "PWM", "开短路"],
           "两档风扇执行器PWM开短路诊断时序", parent="n-0012")
+    # 实测盲区回归节点: 信号名(camelCase/snake_case/ALL_CAPS)、NTC/RT表、分压比、唤醒休眠、hex写入
+    _node(data, "n-0014", "Chiller 出口冷媒温度故障信号", ["chiller", "refrig", "flt", "temp"],
+          "CDD_FH_SNR_CHILLER_REF_FLT 对应出口冷媒温度传感器故障状态", parent="n-0012")
+    _node(data, "n-0015", "电加热器冷却液温度故障上报", ["heater", "clnt", "temp", "flt"],
+          "sensor_can_get_heater_temp_flt_sts 读取电加热回路冷却液故障位", parent="n-0012")
+    _node(data, "n-0016", "PTC12 与 VBATT 开关唤醒休眠时序", ["PTC12", "VBATT_Switch", "唤醒", "休眠"],
+          "休眠前必须关闭 VBATT_Switch 并确认 PTC12 负载电流归零", parent="n-0012")
+    _node(data, "n-0017", "TMCU2.1 VCC2 5V 分压比校准", ["TMCU2.1", "VCC2", "分压比", "5V"],
+          "硬件分压 ratio=1.455 导致 5V 采样偏高，需在标定表修正", parent="n-0012")
+    _node(data, "n-0018", "热敏电阻 RT表 与 Vref 基准采样", ["RT表", "NTC", "Vref", "采样"],
+          "NTC 换算改用实测 Vref 基准电压避免 5V 漂移误差", parent="n-0012")
+    _node(data, "n-0019", "write_did 奇数长度 hex 字符串转字节", ["write_did", "hex", "字节", "奇数长度"],
+          "UDS write_did 传入奇数长度 hex 字符串时需左补零再转换", parent="n-0012")
+    _node(data, "n-0020", "hex_output_name 空值语义", ["hex_output_name", "空值", "构建"],
+          "配置项 hex_output_name 为空字符串时回退默认工程名输出", parent="n-0012")
+    _node(data, "n-0021", "485 Modbus 液冷机组远程升级协议", ["485", "Modbus", "液冷机组", "远程升级"],
+          "RS485 远程升级分包超时需重试三次并校验 CRC16")
+    _node(data, "n-0022", "BSW8 链接报找不到 Os_Link.ld", ["BSW8", "Os_Link.ld", "linker", "EB"],
+          "EB tresos 生成路径未同步导致 build_fcide_1M 链接缺失 Os_Link.ld", parent="n-0012")
+    _node(data, "n-0023", "EXV SPI 预驱通信全无排查", ["EXV", "SPI", "预驱"],
+          "EXV 预驱芯片使能脚拉低导致 SPI 读回全 0xFF", parent="n-0012")
+    _node(data, "n-0024", "电池进水口温度传感器标定", ["BATT_COOL_IN", "温度", "传感器"],
+          "电池进水口温度通道接在 ADC_CH7 需核对原理图上拉电阻", parent="n-0012")
     T.add_assoc(data["nodes"], "n-0001", "n-0006", 1.0)
     T.add_assoc(data["nodes"], "n-0002", "n-0007", 1.0)
     T.add_assoc(data["nodes"], "n-0005", "n-0008", 1.0)
+    T.add_assoc(data["nodes"], "n-0014", "n-0015", 1.0)
     return data
 
 
@@ -87,18 +111,51 @@ CASES = [
     ("oauth expiry", "n-0004"),
     ("mcp discover", "n-0005"),
     ("docker layer prune", "n-0006"),
+    ("godot autoload", "n-0007"),
+    ("mcp instructions", "n-0008"),
+    ("email smtp failover", "n-0009"),
     ("AI 行为树", "n-0010"),
     ("阶段拆分行为树", "n-0010"),
     ("CAN 500ms", "n-0011"),
+    ("CAN 故障 保持", "n-0011"),
     ("TMCU2.5 执行器", "n-0013"),
     ("TMCU2.5 工程", "n-0012"),
     ("TMCU2.5 工程 执行器 PWM", "n-0013"),
+    ("执行器 PWM 开短路", "n-0013"),
+    # 复合标识符 / 实测零命中回归
+    ("CDD_FH_SNR_CHILLER_REF_FLT", "n-0014"),
+    ("SnrCalChillerOutRefrigTFltSts", "n-0014"),
+    ("chiller refrig flt", "n-0014"),
+    ("sensor_can_get_heater_temp_flt_sts", "n-0015"),
+    ("SnrCalClntTforEmCircFltSts", "n-0015"),
+    ("heater temp flt", "n-0015"),
+    ("PTC12 VBATT_Switch 唤醒休眠", "n-0016"),
+    ("VBATT_Switch 休眠", "n-0016"),
+    ("PTC12 唤醒", "n-0016"),
+    ("TMCU2.1 VCC2 分压比 5V ratio 1.455", "n-0017"),
+    ("VCC2 分压比", "n-0017"),
+    ("RT表 NTC Vref", "n-0018"),
+    ("NTC 实测 Vref 基准", "n-0018"),
+    ("hex 字符串 奇数长度 write_did", "n-0019"),
+    ("write_did 奇数长度", "n-0019"),
+    ("hex_output_name 空值语义", "n-0020"),
+    ("485 Modbus 液冷机组 远程升级", "n-0021"),
+    ("RS485 CRC16 升级", "n-0021"),
+    ("BSW8 linker Os_Link.ld EB", "n-0022"),
+    ("build_fcide_1M Os_Link.ld", "n-0022"),
+    ("EXV SPI 预驱", "n-0023"),
+    ("BATT_COOL_IN 原理图", "n-0024"),
+    # 中文标点混合切分
+    ("PTC12、VBATT_Switch；唤醒", "n-0016"),
+    ("TMCU2.1，VCC2，分压比", "n-0017"),
 ]
 
 NEGATIVE_CASES = [
     ("ai", "n-0009"),
     ("build", "n-0009"),
     ("甲乙丙丁", "n-0010"),
+    ("完全无关的量子力学公式", "n-0014"),
+    ("xyz_nonexistent_signal_999", "n-0015"),
 ]
 
 
@@ -111,11 +168,14 @@ def main(argv=None):
     data = make_fixture()
     root = os.path.join(HERE, "_unused_root")
     core_hits = recall_hits = 0
+    over_four = 0
     mrr = chars = 0.0
     t0 = time.perf_counter()
     for _ in range(max(1, a.loops)):
         for q, expected in CASES:
             results, _weak = T.search_compact(data, root, T.parse_query(q), n_core=3, n_extra=1)
+            if len(results) > 4:
+                over_four += 1
             ids = [n["id"] for _, n, _ in results]
             core_ids = [n["id"] for kind, n, _ in results if kind == "核心"]
             if expected in core_ids:
@@ -128,6 +188,33 @@ def main(argv=None):
             chars += sum(len(n.get("title") or "") + len(n.get("summary") or "")
                          + len(",".join(n.get("refs") or [])) for _, n, _ in results)
     elapsed = time.perf_counter() - t0
+    # 别名扩展回归: 临时 aliases.json 双向召回 "R-T表" -> "RT表" (n-0018), "电池进水口" -> "BATT_COOL_IN" (n-0024)
+    import tempfile, shutil, json as _json
+    alias_tmp = tempfile.mkdtemp(prefix="ma_bench_alias_")
+    try:
+        os.makedirs(os.path.join(alias_tmp, "memory"), exist_ok=True)
+        with open(os.path.join(alias_tmp, "memory", "aliases.json"), "w", encoding="utf-8") as _af:
+            _json.dump({"RT表": ["R-T表", "热敏电阻表"], "BATT_COOL_IN": ["电池进水口"]}, _af, ensure_ascii=False)
+        _r_al1, _ = T.search_compact(data, alias_tmp, T.parse_query("R-T表"), n_core=3, n_extra=1)
+        _r_al2, _ = T.search_compact(data, alias_tmp, T.parse_query("电池进水口"), n_core=3, n_extra=1)
+        alias_ok = (any(n["id"] == "n-0018" for _, n, _ in _r_al1)
+                    and any(n["id"] == "n-0024" for _, n, _ in _r_al2))
+    finally:
+        shutil.rmtree(alias_tmp, ignore_errors=True)
+    # 自动父节点防误挂回归: 无关话题携带 -u 不得被盲目吸附到旧硬件节点
+    _ap_unrel = T.suggest_parent(
+        data, "长对话步进漏跑复盘", ["step", "漏跑", "复盘"],
+        "提示词纪律与接力棒复盘", hint_ids=["n-0023"],
+    )
+    _ap_rel = T.suggest_parent(
+        data, "EXV SPI 预驱上电时序", ["EXV", "SPI", "上电"],
+        "EXV 预驱 SPI 初始化延时要求", hint_ids=["n-0023"],
+    )
+    autoparent_ok = (_ap_unrel == "root" and _ap_rel == "n-0023")
+    if a.check and not (alias_ok and autoparent_ok and over_four == 0):
+        print("[bench] FAIL: alias_ok=%s autoparent_ok=%s (unrel=%s rel=%s) over_four=%d"
+              % (alias_ok, autoparent_ok, _ap_unrel, _ap_rel, over_four))
+        return 1
     # 霸榜回归门: 高热弱匹配不得压过强匹配; 近分节点 prev 折扣须换位, 碾压强匹配不被误杀
     data["nodes"]["n-0001"]["score"] = 30
     _r_hot, _ = T.search_compact(data, root, T.parse_query("docker layer prune"), n_core=3, n_extra=1)

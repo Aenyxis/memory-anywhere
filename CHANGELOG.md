@@ -2,6 +2,15 @@
 
 All notable changes to **Memory Anywhere** are documented in this file.
 
+## v1.4.0 (2026-12-26) — Field-Data Hardening: Identifier Recall, Auto-Parent Guard, Ref Repair & Unconditional Relay
+
+### Improvements (driven by 239-node / 669-round production audit)
+- **Compound identifier & alias recall (`tree.py`)**: `tokenize()` and `_score_candidates()` split `camelCase`, `PascalCase`, `snake_case`, `kebab-case`, and letter-digit boundaries (e.g. `SnrCalClntTforEmCircFltSts`, `CDD_FH_SNR_CHILLER_REF_FLT`, `VBATT_Switch`, `PTC12`), while `extract_keywords()` extracts informative sub-tokens from >24-char identifiers. `parse_query()` handles Chinese punctuation (`，`/`、`/`；`/`｜`). Optional `memory/aliases.json` expands queries bidirectionally. `_pick_results()` enforces a hard `≤ n_core + n_extra` cap.
+- **Auto-parenting confidence guard (`tree.py`)**: `suggest_parent()` applies adaptive IDF dampening to high-DF generic tokens, requires real semantic overlap before adding `-u` (`hint_ids`) bonus, and falls back to `root` on ambiguous cross-branch ties (`PARENT_MARGIN = 0.6`).
+- **Unconditional `Next:` + zero-write baton heartbeat (`step.py`, `mcp_server.py`)**: every `step` invocation (including empty args, ignored `-r`/`-p`, or baton-only keepalive) returns a state-aware `Next:` directive and valid `baton`; prompts add mid-task heartbeat injection (every sub-stage or 5–8 tool calls) plus a pre-reply closing gate.
+- **Ref repair & unified diagnostics (`tidy.py`, `step.py`)**: added `tidy.py repair-refs [--remap OLD=NEW] [--drop-broken] [--apply]` (also via `step.py --repair-refs`, auto-backup + undoable); tightened `KW_SOFT_LIMIT` (12 → 8) and default `max_k` (8 → 6); unified `tidy` deep-chain metrics (`deep`, `deep_total`, `max_depth`) and folded structure/quality health into `step.py --stats`.
+- **41-case regression benchmark (`bench/run_bench.py`)**: expanded from 12 to 41 positive + 5 negative cases covering DBC signal names, Chinese punctuation, `aliases.json`, strict `≤4` cap, and auto-parenting regression checks (100% core hit, MRR 0.988, 0 negative FP).
+
 ## v1.3.1 (2026-12-15) — Retrieval Calibration, Selection Fixes & Query Prompt Hygiene
 
 ### Fixes
