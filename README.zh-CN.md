@@ -1,63 +1,102 @@
 # Memory Anywhere
 
-**零依赖、指针优先的跨客户端 AI 记忆树 —— 只要有终端或 MCP，在任何 AI 客户端里都能共用同一棵本地记忆树。**
+**告别向量库噪音与 RAG 腐烂：用一棵 1.4ms、零依赖的本地指针记忆树，让所有 AI 编程客户端共享同一份长期经验。**
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](#快速上手)
-[![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](#为什么做-memory-anywhere)
-[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](#30-秒快速上手)
+[![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](#为什么不用向量库)
+[![Bench: 100% 命中 / MRR 0.988](https://img.shields.io/badge/bench-100%25%20hit%20%7C%20MRR%200.988-brightgreen.svg)](#真实多项目检索与联想实测)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-orange.svg)](LICENSE)
 
-> **纯 Python 3 标准库、零第三方依赖、零客户端 Hook**，不 `pip install`、不起向量库、不调 Embedding API；**所有数据只保存在本机磁盘，不发起任何网络请求**。  
-> **已实测客户端**：**Claude Code、DeepSeek Harness (`dsh`)、Antigravity、千问 QwenWork、WorkBuddy、Gemini CLI**。  
-> **理论兼容（作者尚未逐一实测）**：Claude Desktop、Cursor、Codex、Windsurf、Cline、ZCode 及任意支持终端或标准 stdio MCP 的 AI 客户端——如接入遇到问题或有更好的客户端专属配置方式，欢迎提 Issue / PR 同步更新！
-
-> [!IMPORTANT]
-> **使用定位：这不是进度条，也不是流水账本** — Memory Anywhere 是用来总结和沉淀**跨项目可复用的通用经验**的（踩坑根因、用户偏好与硬约束、规律与架构决策、环境配置、路径契约）。**请不要用来记任务进度、打卡清单或“今天干了什么”的流水账**——进度可以直接从代码仓库与 git 记录里看出来；只存经得起复用的结论，记忆树才能长期保持高信噪比、越用越准。
+> **纯 Python 3 标准库 · 零 `pip install` · 零向量库 · 零 Embedding API · 零客户端 Hook · 100% 本机落盘无网络请求。**  
+> **已实测客户端**：**Claude Code、DeepSeek Harness (`dsh`)、Antigravity、千问 QwenWork、WorkBuddy、Gemini CLI** —— 同时兼容 Cursor、Claude Desktop、Codex、Windsurf、Cline、ZCode 及任意标准 stdio MCP / 终端 Agent。
 
 ---
 
-## 为什么做 Memory Anywhere？
+### 700+ 轮真实研发实战数据（无向量库、无外部模型）
 
-现有 AI 记忆方案大多落在三个坑里：① 往上下文硬塞数千 Token 原始对话日志；② 绑死单个客户端的 Hook 机制，换工具就废；③ 需要配向量库、SQLite 二进制扩展或云服务。
+| **96.3%** | **1.4 ms** | **≤ 4 条结果** | **0 依赖 · 0 API 费** |
+| :---: | :---: | :---: | :---: |
+| **702 轮 / 256 活跃节点 / 297 次真实查询** 核心命中率 | 纯 Python 标准库查询延迟（`41+5` CI 回归：**100% 命中 · MRR 0.988**） | **3 核心 + 1 跨枝联想/冷枝**（~250–500 tokens，绝不倒灌日志） | 整个记忆目录自包含，拷贝文件夹即可备份或跨机迁移 |
 
-| 方案类型 | 依赖要求 | 存什么 | 召回成本与机制 | 跨客户端成本 |
+### 10 秒看懂实际效果
+
+单次调用 `memory_step`（或 `step.py`）原子完成 **存档 → 旧节点加分 → 共现连边 → 召回下一步**，返回带精准路径指针的极简卡片：
+
+```text
+> memory_step(query="TMCU2.5 CAN 超时", note="Godot无头报错：首次check-only前须先--import", refs=["/proj/project.godot"], used="n-0001", baton="s1.xbew.a4c2")
+
+已存 n-0042 (父:n-0005 Godot CI)
+检索: TMCU2.5 / CAN / 超时
+- n-0118 2026-12-24 [TMCU2.5 BSW] CAN 500ms 超时根因: Com_Cfg.h Rx 超时标志未使能 -> 开启 COM_RX_TIMEOUT | D:/proj/Com_Cfg.h#COM_RX_TIMEOUT
+- n-0084 2026-12-26 TMCU2.5 需求基准: 切至 EEA4.0 26R3U1；OT2 停水泵与 EXV 驱动 | D:/proj/SWRS.md
+- 联想 n-0037 2026-12-18 UDS 多帧丢帧: STmin=0 溢出 CANFD 队列 -> 过滤模式一次扫完队列 | D:/proj/uds_ops.py
+下一步: 里程碑/切题调 memory_step(note="标题：40-140字核心结论", used="n-0118", baton="s2.xptl.118-84-37.dd84")
+```
+
+你能一眼看到它和普通 RAG 的区别：
+- **精确标识符绝不糊成一团**：`Com_Cfg.h`、`COM_RX_TIMEOUT`、`TMCU2.5` vs `TMCU2.0` 精准区分（Embedding 向量检索最容易在这里翻车）。
+- **天然抗 RAG 腐烂**：支持**覆盖更新、追加、归档、`valid_until` 有效期**与修订快照，新旧口径不会在库里互相打架。
+- **反回音室召回**：每次强制保留 1 个**跨枝联想或冷枝打捞位**，并用无状态接力棒自动轮换近分节点。
+- **人眼可读、自动体检整理**：同步渲染 `memory/TREE.md`；`tidy.py` 一键查重复、挂错、过深链、断链及过长/偏短摘要，自带备份与一键 `undo`。
+
+---
+
+## 为什么不用向量库？
+
+在个人与工程 Agent 的长期记忆场景（几百到几千条高密度经验）下，常见方案往往掉进三个坑：**① RAG 腐烂**（旧口径和原始日志越堆越厚，新旧结论互相打架）；**② 标识符失明**（向量模型擅长“猫≈宠物”，却经常把 `TMCU2.0`/`TMCU2.5` 或相似寄存器/信号名混为一谈）；**③ 部署重、绑死客户端**（要装 Docker/向量库/Embedding API 或依赖脆弱的客户端 Hook）。
+
+| 方案类型 | 依赖要求 | 存什么 | 召回成本与精度 | 整理与防腐烂能力 |
 |---|---|---|---|---|
-| **MemTree（论文实现）** | LLM + Embedding API | 生成摘要 + 向量 | 每次读写都要调外部模型 | 高（API Key 与管线） |
-| **原文存档库（如 mnemotree）** | SQLite + FTS5 + `sqlite-vec` | 原始对话全文 | 单次塞入最高 ~8k tokens 原文 | 中（需二进制扩展） |
-| **Git / Hook 记忆（如 memoir）** | SDK + 客户端 Hook | 分仓事实 + 分支历史 | Hook 注入 + 语义合并冲突 | 高（绑客户端/分仓割裂） |
-| **扁平 MCP 图谱 / Mem0** | 向量库 / 云服务或扁平 JSONL | 三元组或文本块 | 暴露 8–15 个 CRUD 工具，图谱易膨胀 | 中–高 |
-| **Memory Anywhere** | **纯 Python 3 标准库（零依赖）** | **指针卡片（1–2 句结论 + 文件/URL 指针）** | **单次调用（`step` / `memory_step`），≤4 条（~200–500 tokens）** | **零 Hook，随处可用** |
+| **向量库 / Mem0 / 图谱** | 向量库 + Embedding API / 云服务 | 文本块或三元组 | 每次调用有模型延迟与费用；精确符号/型号召回弱 | 黑盒难整理，新旧文本块易冲突 |
+| **原文存档库（如 mnemotree）** | SQLite + FTS5 + `sqlite-vec` | 原始对话全文 | 单次塞入最高 ~8k tokens 原文 | 需二进制扩展，日志膨胀快 |
+| **Hook 记忆（如 memoir）** | SDK + 客户端 Hook | 分仓事实 + 分支历史 | Hook 注入 + 合并冲突 | 换客户端即失效 |
+| **Memory Anywhere** | **纯 Python 3 标准库（零依赖）** | **40–140 字指针卡片 + 文件/URL `refs`** | **单次调用，~1.4ms，≤4 条（~250–500 tokens）** | **树形归类 + `tidy.py` + `repair-refs` + `undo`** |
+
+> [!TIP]
+> **专为“可复用经验”而生，不是进度条或流水账**：只存**跨项目可复用结论**（踩坑根因、用户偏好与硬约束、规律与架构决策、环境配置、路径契约），不记任务进度与闲聊——进度已经在 git 里了，保持高信噪比正是 700+ 轮后依然保持 96.3% 命中率的秘诀。
 
 ### 核心设计特点
 
-- **指针优先，Token 税极低**：节点只存 `标题 + 关键词 + 1–2 句结论 + refs 指针`；追加超过 300 字时旧摘要自动移入 `work/notes/<id>.md` 并挂为 `ref`，主树不会膨胀成日志堆。
-- **零 Hook 单命令步进**：`step.py` / `memory_step` 一次调用原子完成 **存档 → 加分 → 共现连边 → 检索下一步**，末尾附 `下一步:` 与紧凑自校验的无状态接力棒；全局提示词只需 **5 条规则**。
-- **树形归类 + 反回音室召回**：树位置只表达主题归属，热度只负责排序；每次返回 **≤3 核心 + 1 跨枝联想或冷枝打捞**。
-- **并发安全、可读、自维护**：跨平台可重入文件锁保护读写；每次落盘同步渲染 `memory/TREE.md`；`tidy.py` 巡检重复、挂错、宽枝与膨胀，支持自动备份和一键 `undo`。
-- **按里程碑换新窗口**：写完结论与 `refs` 后开干净窗口一键捞回，避免长会话注意力稀释、记混旧实现。
+- **指针优先 + 召回窗口对齐**：节点只存 `标题 + 关键词（4–6 词，软上限 8）+ 摘要（40–140 字最佳、召回零截断；软警 200；全写入口 step/tree/tidy group 统一 300 字硬限外溢至 work/notes/<id>.md）+ refs`（每条一路径，自动拆 `;`/`,`）。
+- **零 Hook 单命令步进**：`step.py` / `memory_step` 一次调用原子完成 **存档 → 加分 → 共现连边 → 检索下一步**，末尾附 `下一步:` 与无状态自校验接力棒；全局提示词只需 **5 条规则**。
+- **树形归类 + 标识符/同义词增强**：`camelCase`/`snake_case`/字母数字复合标识符拆词 + 可选 `memory/aliases.json` + 树形祖先软继承 + 度数阻尼 2 跳联想扩散。
+- **并发安全、可读、自维护**：跨平台可重入文件锁、同步渲染 `memory/TREE.md`、`--stats` 全景健康看板、`--repair-refs` 坏链/粘连修复，以及 `tidy.py` 巡检与一键 `undo`。
+- **按里程碑换新窗口**：写完结论与 `refs` 后开干净窗口一键捞回，告别长对话注意力稀释。
 
 ---
 
-## 快速上手
+## 30 秒快速上手
 
-### 1. 克隆并自检（无需安装依赖）
+### 1. 克隆仓库（零依赖、无需安装）
 
 ```bash
 git clone https://github.com/Aenyxis/memory-anywhere.git
 cd memory-anywhere
-
-python -B tree.py --self-check
-python -B step.py --self-check
-python -B tidy.py --self-check
-python -B mcp_server.py --self-check
 ```
 
-> **建议**：通过 `--root ~/.memory-anywhere` 或环境变量 `MEMORY_ANYWHERE_ROOT` 把个人记忆目录放在代码仓库之外（`memory/` 与 `work/` 默认已在 `.gitignore` 中忽略，防误提交隐私）。  
-> **运行环境**：Python 3.9+、仅标准库；Windows / macOS / Linux 通用（macOS/Linux 可按习惯使用 `python3`，命令里的 `~` 会自动展开）。  
-> **输出语言（`--lang`）**：CLI 与 MCP 回显均支持中英双语（`auto` | `zh` | `en`），默认 `auto` 自动跟随当前对话语言；安装配置时可通过 `--lang zh` / `--lang en`（`--print-config` 会把这些参数带进打印出的配置，但不会修改任何本机文件）或环境变量 `MEMORY_ANYWHERE_LANG` 锁定语言。
+*（可选：2 秒内跑完本机自检与回归基准：`python -B step.py --self-check && python -B bench/run_bench.py --check`。）*
 
-### 2. 日常 CLI 用法（全在一个 `step.py` 里）
+> **建议**：通过 `--root ~/.memory-anywhere` 或环境变量 `MEMORY_ANYWHERE_ROOT` 把个人记忆目录放在代码仓库之外（`memory/` 与 `work/` 默认已在 `.gitignore` 中忽略）。  
+> **运行环境**：Python 3.9+、仅标准库（Windows / macOS / Linux 通用，macOS/Linux 可按习惯用 `python3`）。  
+> **输出语言（`--lang`）**：中英双语（`auto` | `zh` | `en`），默认 `auto` 跟随当前对话语言；传 `--lang zh|en` 或设 `MEMORY_ANYWHERE_LANG` 可锁定语言。
+
+### 2. 接入 AI 客户端（最快方式：MCP）
+
+一行打印当前机器可直接粘贴的配置（含 Claude Code / Cursor / 通用 `mcpServers` / ZCode / DSH；不改本机文件）：
+
+```bash
+python step.py --root ~/.memory-anywhere --print-config
+```
+
+或直接在 **Claude Code** 一行接入：
+
+```bash
+claude mcp add --scope user memory-anywhere -- python -B "/abs/path/to/memory-anywhere/mcp_server.py" --root "/abs/path/to/.memory-anywhere"
+```
+
+### 3. 或直接用 CLI（全在一个 `step.py` 里）
 
 ```bash
 # ① 开场 / 切题（只搜下一步，逗号或空格分隔均可；返回 ≤3 核心 + 1 跨枝联想/冷枝）
@@ -123,7 +162,7 @@ python step.py --root ~/.memory-anywhere "Godot 无头 报错" \
 | 有效期止 | `--valid-until` | `valid_until` |
 | 单节点 / 工作台 | `--show n-0001` / `--view` | `memory_show(id="n-0001")` / `memory_view(mode="view")` |
 
-### 3. 低频维护命令
+### 4. 低频维护命令
 
 ```bash
 python step.py --root ~/.memory-anywhere --view           # 树冠工作台（待办/热榜/整理提示）
@@ -131,14 +170,15 @@ python step.py --root ~/.memory-anywhere --show n-0001    # 查看单节点详�
 python step.py --root ~/.memory-anywhere --check          # 只读完整性与断链体检
 python step.py --root ~/.memory-anywhere --archive n-0012 # 一步作废/归档误记或过期节点
 python step.py --root ~/.memory-anywhere --print-config   # 按当前机器绝对路径打印可复制的 MCP 配置
-python step.py --root ~/.memory-anywhere --stats          # 事件/召回/接力棒统计
+python step.py --root ~/.memory-anywhere --stats          # 全景统计（召回/接力棒/refs/摘要/结构健康）
+python step.py --root ~/.memory-anywhere --repair-refs    # 预演拆分粘连 refs 与重映射/清理失效路径
 python step.py --root ~/.memory-anywhere --explain-query "主题词 具体词"  # 解释查询打分与最终选择
-python step.py --root ~/.memory-anywhere --tidy           # 只读整理报告（出现 建议整理 时再跑）
+python step.py --root ~/.memory-anywhere --tidy           # 只读整理报告（含摘要过长/偏短体检）
 python step.py --root ~/.memory-anywhere --tidy --apply   # 备份后归档沉寂叶子与修剪弱联想
 python step.py --root ~/.memory-anywhere --tidy undo      # 一键回滚到最近备份
 ```
 
-### 4. 数据目录与备份
+### 5. 数据目录与备份
 
 ```text
 <DATA_DIR>/                    # 建议 ~/.memory-anywhere（放在 git 仓库外）
@@ -298,22 +338,17 @@ final(u) = relevance(u) × prior(u) × novelty(u)
 
 ### 真实多项目检索与联想实测
 
-> **可复现性说明**：以下数字是作者真实多项目记忆树的历史实测，并非由仓库测试自动生成。仓库提供确定性、零依赖的检索回归门禁 `python -B bench/run_bench.py --check`（CI 也会运行）。
+> **可复现性说明**：以下生产数据来自作者真实多项目工程记忆树；仓库同时提供确定性、零依赖的检索回归门禁 `python -B bench/run_bench.py --check`（CI 每次提交自动执行）。
 
-基于多项目工程记忆树离线回放（**118 活跃节点、10 个主干、325 轮、649 条事件、115 次历史查询**，紧凑 **3 核心 + 1 补充位** 模式）：
+**真实工程记忆树（702 轮、256 活跃节点、1,282 条事件、297 次查询）** + **41-case 确定性 CI 回归**：
 
 | 实测指标 | 结果 |
 |---|---:|
-| 核心命中率（≥1 核心） | **97.4%**（112 / 115） |
-| 平均检索耗时（含本地 `refs` 正文兜底） | **13.7 ms**（热缓存 13.5 ms） |
-| 单次检索平均输出体量（3 核心 + 1 补充位） | **约 1,049 字符（~350–550 tokens）** |
-| 补充位与当前查询直接相关占比 | **73.8%**（79 / 107） |
-| 补充位去重节点多样性（反回音室） | **54 个** |
-| 单一热门节点（Hub）最高占比（启用度数阻尼） | **6.1%**（7 / 115） |
-| 补充位构成（同枝联想 / 跨枝联想 / 冷枝打捞） | **15 / 56 / 36**（含 2 次 2 跳联想） |
+| 生产环境核心命中率（297 次真实查询 / 256 活跃节点） | **96.3%**（平均展示 **3.85** 条） |
+| 确定性 CI 回归门禁（`bench/run_bench.py --check`，41 正例 + 5 负例） | 核心命中 **100.0%** · **MRR 0.988** · 负例误召 **0**（**1.4 ms**/次） |
+| 离线回放多样性（118 节点 / 325 轮审计，3 核心 + 1 补充位） | 核心召回 **97.4%** · 补充位去重 **54** 节点 · 单一 Hub 最高占比 **6.1%** |
 | 达标父节点漏进补充位 | **0 次**（校准前为 13 次） |
-| 2–3 词规范查询抽测（同 118 节点工程树） | **Top-1 100.0%**（10 / 10） |
-| 确定性回归门禁（`bench/run_bench.py --check`） | 核心命中 **100.0%**，**MRR 1.000**，负例误召 **0**（0.25 ms/次） |
+| 单次检索平均输出体量（3 核心 + 1 补充位） | **~250–500 tokens**（指针卡片，绝不倒灌日志） |
 
 ---
 

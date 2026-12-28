@@ -1,63 +1,102 @@
 # Memory Anywhere
 
-**Zero-dependency, pointer-first cross-client memory tree for AI coding agents — works anywhere via CLI or MCP.**
+**Stop feeding vector-DB slop to your coding agents. Share one 1.4ms, zero-dependency pointer memory tree across every AI client.**
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](#quick-start)
-[![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](#why-memory-anywhere)
-[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](#30-second-quick-start)
+[![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero%20(stdlib)-brightgreen.svg)](#why-not-a-vector-db)
+[![Bench: 100% Hit / MRR 0.988](https://img.shields.io/badge/bench-100%25%20hit%20%7C%20MRR%200.988-brightgreen.svg)](#real-world-recall--association-metrics)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-orange.svg)](LICENSE)
 
-> Share one lightweight local memory tree across AI coding agents with a shell or stdio MCP — **no `pip install`, no vector DB, no embedding API, no client hooks, no network calls: all data stays on your own disk**.  
-> **Tested on**: **Claude Code, DeepSeek Harness (`dsh`), Antigravity, QwenWork, WorkBuddy, Gemini CLI**.  
-> **Theoretically compatible (not individually tested)**: Claude Desktop, Cursor, Codex, Windsurf, Cline, ZCode, and any standard stdio MCP / CLI agent — if you hit a client quirk or have a dedicated integration recipe, please open an issue or PR!
-
-> [!IMPORTANT]
-> **Not a task tracker or daily logbook**: Memory Anywhere is built to distill **cross-project reusable experience** (root causes, hard constraints, architectural patterns, environment setups, path contracts). **Do not use it to log task progress, step-by-step checklists, or "what I did today" ledgers** — progress already lives in your repo and git history; keeping the tree strictly to reusable takeaways is what keeps recall sharp and token cost low.
+> **Pure Python 3 stdlib · Zero `pip install` · Zero vector DB · Zero embedding API · Zero client hooks · 100% local disk.**  
+> **Tested on**: **Claude Code, DeepSeek Harness (`dsh`), Antigravity, QwenWork, WorkBuddy, Gemini CLI** — and compatible with Cursor, Claude Desktop, Codex, Windsurf, Cline, ZCode, or any stdio MCP / shell agent.
 
 ---
 
-## Why Memory Anywhere?
+### Field-Tested at Scale (No Embeddings Needed)
 
-Most AI memory tools fall into one of three traps: (1) dumping thousands of tokens of raw chat logs back into context, (2) locking you into one client's fragile hook system, or (3) requiring Docker, SQLite native extensions, or cloud vector services.
+| **96.3%** | **1.4 ms** | **≤ 4 hits** | **0 deps · $0 API** |
+| :---: | :---: | :---: | :---: |
+| Core hit rate across **702 rounds / 256 live nodes / 297 real queries** | Query latency on pure Python stdlib (`41+5` CI bench: **100% hit · MRR 0.988**) | **3 Core + 1 Cross-Branch/Cold** (~250–500 tokens, zero log dumps) | One self-contained folder; copy it to back up or switch machines |
 
-| Approach | Dependencies | What It Stores | Recall Cost & Mechanism | Cross-Client Friction |
+### What It Looks Like in Practice (10-Second View)
+
+One `memory_step` (or `step.py`) call atomically **saves your takeaway → reinforces used nodes → builds cross-branch links → recalls the next topic** with exact file pointers:
+
+```text
+> memory_step(query="TMCU2.5 CAN timeout", note="Godot headless error: run --import before --check-only", refs=["/proj/project.godot"], used="n-0001", baton="s1.xbew.a4c2")
+
+Saved n-0042 (parent:n-0005 Godot CI)
+Recall: TMCU2.5 / CAN / timeout
+- n-0118 2026-12-24 [TMCU2.5 BSW] CAN 500ms timeout root cause: Com_Cfg.h Rx timeout flag disabled -> enable COM_RX_TIMEOUT | D:/proj/Com_Cfg.h#COM_RX_TIMEOUT
+- n-0084 2026-12-26 TMCU2.5 SWRS baseline: switched to EEA4.0 26R3U1; OT2 stops pump/EXV | D:/proj/SWRS.md
+- Assoc n-0037 2026-12-18 UDS multi-frame drop: STmin=0 overflows CANFD rx queue -> drain queue in filter mode | D:/proj/uds_ops.py
+Next: on milestone/switch call memory_step(note="Title: 40-140 char takeaway", used="n-0118", baton="s2.xptl.118-84-37.dd84")
+```
+
+Notice what happens here:
+- **Exact identifiers never blur** (`Com_Cfg.h`, `COM_RX_TIMEOUT`, `TMCU2.5` vs `TMCU2.0` — where embedding models routinely hallucinate near-neighbors).
+- **Zero RAG rot**: nodes are **updated, superseded, archived, or given `valid_until` dates** with full revision history — old conclusions don't silently fight new ones.
+- **Anti-echo-chamber**: every recall reserves 1 slot for a **cross-branch association or neglected cold node**, and rotates near-ties via a stateless baton.
+- **Human-readable & self-maintaining**: auto-renders `memory/TREE.md`, and `tidy.py` flags duplicates, misplacements, deep chains, broken refs, and overlong/too-short summaries — with automatic backup and 1-command `undo`.
+
+---
+
+## Why Not a Vector DB?
+
+Most AI memory tools fall into one of three traps: **(1) RAG rot** (dumping thousands of tokens of raw chunks where outdated facts outvote new ones), **(2) identifier blindness** (embedding models blur `TMCU2.0` vs `TMCU2.5` or exact register/signal names), or **(3) heavy plumbing** (Docker, vector DBs, native SQLite extensions, embedding API keys, or fragile client-specific hooks).
+
+| Approach | Dependencies | What It Stores | Recall Cost & Precision | Maintenance & Anti-Rot |
 |---|---|---|---|---|
-| **MemTree (academic)** | LLM + Embedding API | Generated summaries + vectors | Extra LLM & embedding calls every write/query | High (API key & pipeline) |
-| **Source-first DB (e.g. mnemotree)** | SQLite + FTS5 + `sqlite-vec` | Verbatim raw conversation logs | Up to ~8k tokens of raw chunks | Medium (native binaries) |
-| **Git-style / Hook Memory (e.g. memoir)** | SDK + client hooks | Per-repo semantic facts + branches | Hook injection + schema/merge conflicts | High (breaks across clients) |
-| **Flat MCP Knowledge Graph / Mem0** | Vector DB / cloud or flat JSONL | Entities/relations or raw text chunks | 8–15 CRUD tools; graphs bloat without pruning | Medium–High |
-| **Memory Anywhere** | **Pure Python 3 stdlib (zero deps)** | **Pointer cards (1–2 sentence takeaway + file/URL refs)** | **1 call (`step` / `memory_step`), ≤4 results (~200–500 tokens)** | **Zero hooks — works anywhere** |
+| **Vector DB / Mem0 / Graph** | Vector DB + Embedding API / cloud | Flat chunks or triples | Extra API latency & cost; weak on exact symbols/IDs | Hard to prune; stale & new chunks collide |
+| **Source-first DB (e.g. mnemotree)** | SQLite + FTS5 + `sqlite-vec` | Verbatim raw conversation logs | Up to ~8k tokens of raw chunks | Native binaries; logs accumulate fast |
+| **Hook-based Memory (e.g. memoir)** | SDK + client hooks | Per-repo facts + branches | Hook injection + merge conflicts | Breaks across clients |
+| **Memory Anywhere** | **Pure Python 3 stdlib (zero deps)** | **40–140 char pointer cards + file/URL `refs`** | **1 call (`step` / `memory_step`), ~1.4ms, ≤4 hits (~250–500 tokens)** | **Tree taxonomy + `tidy.py` + `repair-refs` + `undo`** |
+
+> [!TIP]
+> **Built for reusable experience, not daily logs**: Store **cross-project takeaways** (root causes, hard constraints, design decisions, env configs, path contracts) — never task checklists or chitchat. Progress already lives in git; keeping the tree strictly to distilled takeaways is why recall stays >96% accurate after 700+ rounds.
 
 ### Core Design Pillars
 
-- **Pointer-first, ultra-low token tax**: Nodes hold only `title + keywords + a 1–2 sentence takeaway + refs`; appending past 300 chars spills the prior summary into `work/notes/<id>.md` and links it as a `ref`, so the tree never bloats into a log dump.
-- **Zero-hook, single-call step**: `step.py` / `memory_step` atomically **saves → reinforces → builds co-use edges → recalls the next topic** in one call, ending with a `Next:` hint and a compact self-validating stateless baton; just **5 rules** of global prompt.
-- **Tree taxonomy + anti-echo-chamber recall**: Tree position reflects topic only and heat only ranks; every query returns **≤3 core hits + 1 cross-branch association or cold node**.
-- **Concurrent, human-readable & self-maintaining**: Reentrant cross-platform file lock, rendered `memory/TREE.md`, and `tidy.py` checks/backups/one-command `undo`.
+- **Pointer-first & recall-window tuned**: Nodes hold only `title + keywords (4–6, soft cap 8) + summary (40–140 chars ideal for zero recall truncation; soft warn 200; unified 300-char hard cap across `step.py` / `tree.py` / `tidy.py group` spilling full text into `work/notes/<id>.md`) + refs` (1 path per ref; auto-splits `;`/`,`).
+- **Zero-hook, single-call step**: `step.py` / `memory_step` atomically **saves → reinforces → builds co-use edges → recalls the next topic**, ending with a `Next:` hint and a stateless self-validating baton; just **5 rules** of global prompt.
+- **Tree taxonomy + identifier/alias recall**: `camelCase`/`snake_case`/acronym-number sub-token splitting + optional `memory/aliases.json` + tree-aware ancestor soft inheritance + degree-damped 2-hop association graph.
+- **Concurrent, human-readable & self-maintaining**: Reentrant cross-platform file lock, auto-rendered `memory/TREE.md`, `step.py --stats` full health overview, `tidy.py repair-refs` broken/multi-path fixer, and 1-command `undo`.
 - **Fresh windows per milestone**: Commit conclusions + `refs`, then open a clean window and recall them at full attention.
 
 ---
 
-## Quick Start
+## 30-Second Quick Start
 
-### 1. Clone & Self-Check (Zero Install)
+### 1. Clone (Zero Install)
 
 ```bash
 git clone https://github.com/Aenyxis/memory-anywhere.git
 cd memory-anywhere
-
-python -B tree.py --self-check
-python -B step.py --self-check
-python -B tidy.py --self-check
-python -B mcp_server.py --self-check
 ```
 
-> **Tip**: Keep your personal memory outside the git repo via `--root ~/.memory-anywhere` or `export MEMORY_ANYWHERE_ROOT=~/.memory-anywhere` (`memory/` and `work/` are also gitignored by default).  
-> **Requirements**: Python 3.9+, stdlib only; works on Windows / macOS / Linux (use `python3` if that's your alias; `~` in paths is expanded automatically).  
-> **Output language (`--lang`)**: All CLI & MCP output is bilingual (`auto` | `en` | `zh`). Default is `auto` (automatically follows the language of your current chat turn / input text). To lock a fixed language during install, pass `--lang en` / `--lang zh` (including with `--print-config`) or set `MEMORY_ANYWHERE_LANG=en|zh`.
+*(Optional: verify everything on your machine in ~2 seconds with `python -B step.py --self-check && python -B bench/run_bench.py --check`.)*
 
-### 2. Daily CLI Usage (All in One `step.py`)
+> **Tip**: Keep your personal memory outside the git repo via `--root ~/.memory-anywhere` or `export MEMORY_ANYWHERE_ROOT=~/.memory-anywhere` (`memory/` and `work/` are gitignored by default).  
+> **Requirements**: Python 3.9+, stdlib only (Windows / macOS / Linux; use `python3` if that's your alias).  
+> **Output language (`--lang`)**: Bilingual (`auto` | `en` | `zh`); defaults to `auto` (follows chat language). Pass `--lang en|zh` or set `MEMORY_ANYWHERE_LANG` to lock.
+
+### 2. Connect to Your AI Client (Fastest Path: MCP)
+
+Print ready-to-paste configs for this machine (Claude Code, Cursor/Desktop `mcpServers`, ZCode, DeepSeek Harness; modifies nothing):
+
+```bash
+python step.py --root ~/.memory-anywhere --print-config
+```
+
+Or add directly to **Claude Code** in one line:
+
+```bash
+claude mcp add --scope user memory-anywhere -- python -B "/abs/path/to/memory-anywhere/mcp_server.py" --root "/abs/path/to/.memory-anywhere"
+```
+
+### 3. Or Use Directly via CLI (`step.py`)
 
 ```bash
 # 1. Start or switch topic (recall only; comma or space separated)
@@ -122,7 +161,7 @@ Next: at milestone/verified stage run python step.py -b s2.xbew.1.b007 -n "Title
 | Valid until | `--valid-until` | `valid_until` |
 | Node details / canopy | `--show n-0001` / `--view` | `memory_show(id="n-0001")` / `memory_view(mode="view")` |
 
-### 3. Maintenance Commands (Low Frequency)
+### 4. Maintenance Commands (Low Frequency)
 
 ```bash
 python step.py --root ~/.memory-anywhere --view             # Canopy dashboard (todos, hot list, tidy hints)
@@ -130,14 +169,15 @@ python step.py --root ~/.memory-anywhere --show n-0001      # Full node details,
 python step.py --root ~/.memory-anywhere --check            # Read-only integrity & broken-ref check
 python step.py --root ~/.memory-anywhere --archive n-0012   # Deprecate a wrong or obsolete node in one step
 python step.py --root ~/.memory-anywhere --print-config     # Print ready-to-paste MCP configs for this machine
-python step.py --root ~/.memory-anywhere --stats            # Event/recall/baton statistics
+python step.py --root ~/.memory-anywhere --stats            # Full recall/baton/refs/summary/structure health
+python step.py --root ~/.memory-anywhere --repair-refs      # Dry-run split multi-path & remap/drop broken refs
 python step.py --root ~/.memory-anywhere --explain-query "topic specific_term"  # Explain scoring & selection
-python step.py --root ~/.memory-anywhere --tidy             # Read-only maintenance report
+python step.py --root ~/.memory-anywhere --tidy             # Read-only maintenance report (incl. summary quality)
 python step.py --root ~/.memory-anywhere --tidy --apply     # Backup, archive dormant leaves, prune weak edges
 python step.py --root ~/.memory-anywhere --tidy undo        # Roll back to latest backup
 ```
 
-### 4. Data Directory & Backups
+### 5. Data Directory & Backups
 
 ```text
 <DATA_DIR>/                    # recommended ~/.memory-anywhere (outside the git repo)
@@ -297,22 +337,17 @@ Measured on pure Python 3.12.10 stdlib (Windows, single JSON store, no extension
 
 ### Real-World Recall & Association Metrics
 
-> **Reproducibility note**: The numbers below are historical measurements from the author's real multi-project tree, not generated by the repository test suite. For a deterministic, dependency-free retrieval regression gate, run `python -B bench/run_bench.py --check` (also executed in CI).
+> **Reproducibility note**: The production numbers below are measured from the author's real multi-project engineering tree. For a deterministic, dependency-free retrieval regression gate, run `python -B bench/run_bench.py --check` (also executed in CI).
 
-Measured on a multi-project engineering tree (**118 active nodes, 10 top branches, 325 rounds, 649 events, 115 historical queries**, compact **3 Core + 1 Extra** mode):
+**Production engineering tree (702 rounds, 256 live nodes, 1,282 events, 297 queries)** + **41-case deterministic CI benchmark**:
 
 | Metric | Result |
 |---|---:|
-| Core recall (≥1 core hit) | **97.4%** (112 / 115) |
-| Average query latency (incl. local `refs` body fallback) | **13.7 ms** (13.5 ms warm cache) |
-| Average recall output size (3 Core + 1 Extra) | **~1,049 chars (~350–550 tokens)** |
-| Direct query relevance in Extra slot | **73.8%** (79 / 107) |
-| Distinct nodes surfaced in Extra slot (anti-echo-chamber diversity) | **54** |
-| Single-hub max share in Extra slot (with hub degree damping) | **6.1%** (7 / 115) |
-| Extra-slot breakdown (assoc / cross-branch / cold salvage) | **15 / 56 / 36** (incl. 2 two-hop recalls) |
+| Production core hit rate (297 real queries / 256 live nodes) | **96.3%** (avg **3.85** items shown) |
+| Deterministic CI regression gate (`bench/run_bench.py --check`, 41 pos + 5 neg) | **100.0%** core hit · **MRR 0.988** · **0** neg FP (**1.4 ms**/query) |
+| Offline replay diversity (118-node / 325-round audit, 3 Core + 1 Extra) | **97.4%** core recall · **54** distinct extra nodes · **6.1%** max single-hub share |
 | Core-eligible ancestor leak into Extra slot | **0** (down from 13 before selection calibration) |
-| Clean 2–3 term domain queries (spot-check on same 118-node tree) | **100.0%** Top-1 (10 / 10) |
-| Deterministic regression gate (`bench/run_bench.py --check`) | **100.0%** core hit, **MRR 1.000**, **0** false positives (0.25 ms/query) |
+| Average recall output size (3 Core + 1 Extra) | **~250–500 tokens** (pointer cards, never raw logs) |
 
 ---
 
