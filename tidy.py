@@ -21,6 +21,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -405,6 +406,17 @@ def analyze(data):
     rep["deep"].sort(key=lambda x: (-x[1], x[0]))
     rep["deep_total"] = deep_total
     rep["max_depth"] = max_depth
+
+    # 10. 摘要质量(超软/硬限 + 过短待核，仅报告不自动改写)
+    rep["sum_over"] = sorted(
+        [(nid, len(n.get("summary") or "")) for nid, n in live.items() if len(n.get("summary") or "") > T.SUMMARY_SOFT_LIMIT],
+        key=lambda x: (-x[1], x[0]),
+    )
+    rep["sum_hard_count"] = sum(1 for _, slen in rep["sum_over"] if slen > T.SUMMARY_HARD_LIMIT)
+    rep["sum_short"] = sorted(
+        [(nid, len(n.get("summary") or "")) for nid, n in live.items() if len(n.get("summary") or "") < T.SUMMARY_SHORT_LIMIT],
+        key=lambda x: (x[1], x[0]),
+    )
     return rep
 
 
@@ -482,6 +494,27 @@ def print_report(data, rep, lang="auto"):
                    "- `%s` %s(子树 %d) → 按主题上挪 `python tidy.py move %s --to %s`(%s) 或 group 归拢",
                    "- `%s` %s (subtree %d) -> lift with `python tidy.py move %s --to %s`(%s) or group") % (
             nid, t(nid), size, nid, to, t(to)))
+    print(T.tr(
+        lg,
+        "### 摘要过长 (%d，其中 >%d 硬限 %d)",
+        "### Overlong Summaries (%d, >%d hard limit: %d)",
+    ) % (len(rep.get("sum_over") or []), T.SUMMARY_HARD_LIMIT, int(rep.get("sum_hard_count", 0))))
+    for nid, slen in (rep.get("sum_over") or [])[:10]:
+        flag = T.tr(lg, " [超硬限]", " [HARD]") if slen > T.SUMMARY_HARD_LIMIT else ""
+        print(T.tr(lg,
+                   "- `%s` %s: %d 字%s → `python tree.py update %s --summary \"40~140字核心结论\"`",
+                   "- `%s` %s: %d chars%s -> `python tree.py update %s --summary \"40-140 char takeaway\"`") % (
+            nid, t(nid), slen, flag, nid))
+    print(T.tr(
+        lg,
+        "### 摘要偏短待核 (%d，<%d 字；高密度短句可保留，仅目录标题请补结论)",
+        "### Short Summaries to Review (%d, < %d chars; keep dense facts, expand bare labels)",
+    ) % (len(rep.get("sum_short") or []), T.SUMMARY_SHORT_LIMIT))
+    for nid, slen in (rep.get("sum_short") or [])[:8]:
+        print(T.tr(lg,
+                   "- `%s` %s: %d 字 → `python tree.py update %s --summary \"补齐根因/口径/修复\"`",
+                   "- `%s` %s: %d chars -> `python tree.py update %s --summary \"add concrete takeaway\"`") % (
+            nid, t(nid), slen, nid))
     print(T.tr(lg,
                "\n完成 B 类后跑 `python tidy.py --apply` 收尾（会备份并标记已整理）；改坏了 `python tidy.py undo`。",
                "\nAfter Section B, finish with `python tidy.py --apply` (creates backup); rollback with `python tidy.py undo`."))
@@ -751,6 +784,27 @@ def self_check():
         chk("showing the target node" in buf_show.getvalue()
             and ("ID: %s" % wa) in buf_show.getvalue(), "show跟随merged_into")
 
+        # 摘要质量检测(过长/过短) + repair-refs 逗号多路径拆分(覆盖 import re 回归)
+        over_id = new_node(d2, br_a, "超长摘要节点", ["超长"], "超" * (T.SUMMARY_HARD_LIMIT + 20))
+        short_id = new_node(d2, br_a, "偏短摘要节点", ["偏短"], "仅目录")
+        f1 = os.path.join(tmp, "work", "rr_a.c")
+        f2 = os.path.join(tmp, "work", "rr_b.c")
+        os.makedirs(os.path.dirname(f1), exist_ok=True)
+        for fp in (f1, f2):
+            with io.open(fp, "w", encoding="utf-8") as f:
+                f.write("/* ok */\n")
+        d2["nodes"][short_id]["refs"] = [f1 + "," + f2]
+        T.save_tree(d2, root=tmp)
+        rep2 = analyze(d2)
+        chk(any(nid == over_id for nid, _ in rep2.get("sum_over") or [])
+            and rep2.get("sum_hard_count", 0) >= 1, "tidy 摘要过长识别")
+        chk(any(nid == short_id for nid, _ in rep2.get("sum_short") or []), "tidy 摘要偏短识别")
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_rr = repair_refs(tmp, apply_fix=True, lang="zh")
+        d3 = T.load_tree(tmp)
+        chk(rc_rr == 0 and f1 in d3["nodes"][short_id]["refs"] and f2 in d3["nodes"][short_id]["refs"],
+            "repair-refs 逗号拆分")
+
         print("[tidy.py self-check]", "OK" if ok else "FAIL: " + ", ".join(fails))
         return 0 if ok else 1
     finally:
@@ -822,6 +876,7 @@ def main(argv=None):
                         return 1
                     backup(root)
                     mid = new_node(data, a.parent, a.title.strip(), T.parse_list(a.kw), a.summary.strip())
+                    spilled, orig_sum_len, spill_rel = T.enforce_summary_hard_limit(root, mid, data["nodes"][mid])
                     msgs = []
                     for x in ids:
                         ok, msg = move_subtree(data, x, mid, lang=lg)
@@ -831,6 +886,19 @@ def main(argv=None):
                     T.log_event({"op": "tidy_group", "id": mid, "parent": a.parent, "members": ids}, root=root)
                     print(T.tr(lg, "✓ 新建中间节点 `%s` %s，归拢 %d 个:", "✓ Created group node `%s` %s, moved %d:") % (mid, a.title, len(ids)))
                     print("\n".join(msgs))
+                    if spilled:
+                        print(T.tr(lg,
+                                   "⚠ 摘要超 %d 字硬限(%d字): 全文已移入 %s，摘要已截断",
+                                   "⚠ Summary exceeded %d-char hard limit (%d chars): full text saved to %s and truncated") % (
+                            T.SUMMARY_HARD_LIMIT, orig_sum_len, spill_rel))
+                    elif orig_sum_len > T.SUMMARY_SOFT_LIMIT:
+                        print(T.tr(lg,
+                                   "⚠ 摘要偏长(%d字 > %d): 建议 40~140 字",
+                                   "⚠ Summary long (%d chars > %d): aim for 40-140 chars") % (orig_sum_len, T.SUMMARY_SOFT_LIMIT))
+                    elif 0 < orig_sum_len < T.SUMMARY_SHORT_LIMIT:
+                        print(T.tr(lg,
+                                   "⚠ 摘要偏短(%d字 < %d): 建议补齐具体结论",
+                                   "⚠ Summary short (%d chars < %d): consider adding a concrete takeaway") % (orig_sum_len, T.SUMMARY_SHORT_LIMIT))
                     return 0
                 if a.cmd == "merge":
                     backup(root)

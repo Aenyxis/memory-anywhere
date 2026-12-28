@@ -336,36 +336,53 @@ def _parse_used(raw):
 # ============================================================
 def _spill_summary(root, nid, n, old, heading="旧摘要"):
     """把超长/旧摘要追加到 work/notes/<id>.md 并挂为 ref(正文兜底仍可搜到), 返回相对路径。"""
-    rel = "work/notes/%s.md" % nid
-    full = os.path.join(T.paths(root)["work"], "notes", nid + ".md")
-    os.makedirs(os.path.dirname(full), exist_ok=True)
-    with io.open(full, "a", encoding="utf-8", newline="\n") as f:
-        f.write("## %s %s %s\n\n%s\n\n" % (T.today_str(), n.get("title", ""), heading, old))
-    if rel not in n["refs"]:
-        n["refs"].append(rel)
-    return rel
+    return T.spill_summary(root, nid, n, old, heading=heading)
 
 
 def _enforce_summary_hard_limit(root, lg, is_mcp, warns, nid, n):
     """摘要超过硬限时将全文外溢到 work/notes/<id>.md 并截断，确保落盘不超限。"""
-    text = n.get("summary") or ""
-    if len(text) <= T.SUMMARY_HARD_LIMIT:
+    spilled, orig_len, rel = T.enforce_summary_hard_limit(root, nid, n, heading="全文")
+    if not spilled:
         return False
-    rel = _spill_summary(root, nid, n, text, heading="全文")
-    n["summary"] = text[: T.SUMMARY_HARD_LIMIT - 1].rstrip() + "…"
     if is_mcp:
         warns.append(T.tr(
             lg,
             "⚠ 摘要超 %d 字硬限(%d字): 全文已移入 %s，摘要已截断；建议用 note=\"%s 1句结论\" 精简",
             "⚠ Summary exceeded %d-char hard limit (%d chars): full text saved to %s and summary truncated; consider tightening via note=\"%s 1-sentence takeaway\"",
-        ) % (T.SUMMARY_HARD_LIMIT, len(text), rel, nid))
+        ) % (T.SUMMARY_HARD_LIMIT, orig_len, rel, nid))
     else:
         warns.append(T.tr(
             lg,
             "⚠ 摘要超 %d 字硬限(%d字): 全文已移入 %s，摘要已截断；建议 -n \"%s 1句结论\" 精简",
             "⚠ Summary exceeded %d-char hard limit (%d chars): full text saved to %s and summary truncated; consider tightening with -n \"%s 1-sentence takeaway\"",
-        ) % (T.SUMMARY_HARD_LIMIT, len(text), rel, nid))
+        ) % (T.SUMMARY_HARD_LIMIT, orig_len, rel, nid))
     return True
+
+
+def _warn_summary_quality(root, lg, is_mcp, warns, nid, n, check_short=True):
+    """统一校验摘要硬限/软上限/过短软提示。"""
+    if _enforce_summary_hard_limit(root, lg, is_mcp, warns, nid, n):
+        return
+    slen = len(n.get("summary") or "")
+    if slen > T.SUMMARY_SOFT_LIMIT:
+        if is_mcp:
+            warns.append(T.tr(
+                lg,
+                "⚠ 摘要偏长(%d字>%d)，建议 40~140 字(140 字内召回零截断)，正文请放文件用 refs 指向",
+                "⚠ Summary long (%d chars > %d); aim for 40-140 chars (zero recall truncation) and link full text via refs",
+            ) % (slen, T.SUMMARY_SOFT_LIMIT))
+        else:
+            warns.append(T.tr(
+                lg,
+                "⚠ 摘要偏长(%d字>%d)，建议 40~140 字(140 字内召回零截断)，正文请放文件用 -r 指向",
+                "⚠ Summary long (%d chars > %d); aim for 40-140 chars (zero recall truncation) and link full text via -r",
+            ) % (slen, T.SUMMARY_SOFT_LIMIT))
+    elif check_short and 0 < slen < T.SUMMARY_SHORT_LIMIT:
+        warns.append(T.tr(
+            lg,
+            "⚠ 摘要偏短(%d字<%d)，建议写明具体结论/根因/口径，避免仅留目录标题",
+            "⚠ Summary short (%d chars < %d); include the concrete takeaway/root cause/rule, not just a bare label",
+        ) % (slen, T.SUMMARY_SHORT_LIMIT))
 
 
 def _ref_exists(root_dir, r):
@@ -554,19 +571,7 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
                 if parent_move:
                     n["parent"] = parent
                     action_msg += T.tr(lg, " 挪到 %s", " moved to %s") % _node_label(data, parent)
-                if not _enforce_summary_hard_limit(root, lg, is_mcp, warns, target_id, n) and len(n.get("summary", "")) > T.SUMMARY_SOFT_LIMIT:
-                    if is_mcp:
-                        warns.append(T.tr(
-                            lg,
-                            "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 refs 指向",
-                            "⚠ Summary long (%d chars > %d); store full text in a file and link via refs",
-                        ) % (len(n["summary"]), T.SUMMARY_SOFT_LIMIT))
-                    else:
-                        warns.append(T.tr(
-                            lg,
-                            "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 -r 指向",
-                            "⚠ Summary long (%d chars > %d); store full text in a file and link via -r",
-                        ) % (len(n["summary"]), T.SUMMARY_SOFT_LIMIT))
+                _warn_summary_quality(root, lg, is_mcp, warns, target_id, n, check_short=bool(summary))
     elif mode in ("add", "update"):
         # 若 update 指向了不存在的 id，宽容降级为新增，不丢内容（剥离追加标记避免污染标题）
         if mode == "update":
@@ -643,19 +648,7 @@ def _commit_on_data(data, root, note_raw, refs, used_raw, force_decay=False, par
         else:
             reparent_hint = T.tr(lg, '; 改父用 -n "%s" -p <id>', '; fix parent via -n "%s" -p <id>') % nid
         action_msg = T.tr(lg, "已存 %s (父:%s%s)", "Saved %s (parent:%s%s)") % (nid, _node_label(data, par), reparent_hint)
-        if not _enforce_summary_hard_limit(root, lg, is_mcp, warns, nid, node) and len(node.get("summary", "")) > T.SUMMARY_SOFT_LIMIT:
-            if is_mcp:
-                warns.append(T.tr(
-                    lg,
-                    "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 refs 指向",
-                    "⚠ Summary long (%d chars > %d); store full text in a file and link via refs",
-                ) % (len(node["summary"]), T.SUMMARY_SOFT_LIMIT))
-            else:
-                warns.append(T.tr(
-                    lg,
-                    "⚠ 摘要偏长(%d字>%d)，正文建议放文件用 -r 指向",
-                    "⚠ Summary long (%d chars > %d); store full text in a file and link via -r",
-                ) % (len(node["summary"]), T.SUMMARY_SOFT_LIMIT))
+        _warn_summary_quality(root, lg, is_mcp, warns, nid, node, check_short=True)
 
     all_used = []
     for x in used_arg + ([touched_id] if touched_id else []):
@@ -1054,6 +1047,7 @@ def run_stats(root, lang="auto"):
     ref_ok_rate = (100.0 * (rh["total"] - rh["broken"]) / rh["total"]) if rh["total"] else 100.0
     sum_over_200 = sum(1 for n in live if len(n.get("summary") or "") > T.SUMMARY_SOFT_LIMIT)
     sum_over_300 = sum(1 for n in live if len(n.get("summary") or "") > T.SUMMARY_HARD_LIMIT)
+    sum_short = sum(1 for n in live if len(n.get("summary") or "") < T.SUMMARY_SHORT_LIMIT)
     kw_over = sum(1 for n in live if len(n.get("keywords") or []) > T.KW_SOFT_LIMIT)
     never_seen = sum(1 for n in live if int(n.get("seen", 0)) == 0)
     _arch = 0
@@ -1076,10 +1070,10 @@ def run_stats(root, lang="auto"):
                "- Baton (commit): %s | (query): %s") % (
         ", ".join("%s=%d" % (k, v) for k, v in sorted(batons.items())) or "-",
         ", ".join("%s=%d" % (k, v) for k, v in sorted(q_batons.items())) or "-"))
-    print(T.tr(lg, "- 数据质量: refs 可解析 %.1f%% (%d/%d, 失效 %d, 粘连 %d) | 摘要>200:%d (>300:%d) | 关键词>%d:%d | 从未召回 %d (%.1f%%)",
-               "- Data quality: refs valid %.1f%% (%d/%d, broken %d, multi %d) | summary>200:%d (>300:%d) | kw>%d:%d | unseen %d (%.1f%%)") % (
+    print(T.tr(lg, "- 数据质量: refs 可解析 %.1f%% (%d/%d, 失效 %d, 粘连 %d) | 摘要>200:%d (>300:%d, <%d:%d) | 关键词>%d:%d | 从未召回 %d (%.1f%%)",
+               "- Data quality: refs valid %.1f%% (%d/%d, broken %d, multi %d) | summary>200:%d (>300:%d, <%d:%d) | kw>%d:%d | unseen %d (%.1f%%)") % (
         ref_ok_rate, rh["total"] - rh["broken"], rh["total"], rh["broken"], rh["multi"],
-        sum_over_200, sum_over_300, T.KW_SOFT_LIMIT, kw_over,
+        sum_over_200, sum_over_300, T.SUMMARY_SHORT_LIMIT, sum_short, T.KW_SOFT_LIMIT, kw_over,
         never_seen, (100.0 * never_seen / len(live)) if live else 0.0))
     if used_counts:
         top_used = sorted(used_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
@@ -1779,10 +1773,11 @@ def self_check():
         n_arch1 = T.load_tree(tmp)["nodes"][nid_hl]
         chk(rc_au == 0 and "已归档" in out_au and rc_an == 0 and "已归档" in out_an
             and n_arch1["score"] == sc0 and n_arch1["used"] == us0 and n_arch1["summary"] == sum0, "归档节点拒绝加分与改写")
-        # 降级新增剥离追加标记
-        rc_fb, _ = run_cap(note="n-9999 补充：降级测试", lang="zh")
+        # 降级新增剥离追加标记 + 偏短摘要软提醒
+        rc_fb, out_fb = run_cap(note="n-9999 补充：降级测试", lang="zh")
         n_fb = [v for v in T.load_tree(tmp)["nodes"].values() if v.get("summary") == "降级测试"]
         chk(rc_fb == 0 and len(n_fb) == 1 and n_fb[0]["title"] == "降级测试", "降级新增剥离追加标记")
+        chk("摘要偏短" in out_fb, "偏短摘要软提醒")
         # 9) 自动父节点防零重叠 -u 盲目误挂 + --repair-refs (拆分/重映射/清理) + --doctor
         d_ap = T.load_tree(tmp)
         unrelated_u = [k for k, v in d_ap["nodes"].items() if k != "root" and v.get("status") != "archived"][0]

@@ -105,8 +105,9 @@ def tr(lang, zh, en):
 
 VALID_STATUS = ("todo", "doing", "done", "note", "archived")
 VALID_ORIGIN = ("self", "external", "human")
-SUMMARY_SOFT_LIMIT = 200
-SUMMARY_HARD_LIMIT = 300        # 「补充」追加后超过此长度: 旧摘要溢出到 work/notes/<id>.md, 摘要只留本次补充
+SUMMARY_SHORT_LIMIT = 25        # 摘要过短软提醒阈值(不拦截; 仅提示核查是否只写了目录标题)
+SUMMARY_SOFT_LIMIT = 200        # 建议 40~140 字(140 字内召回零截断), 超过 200 字软提醒
+SUMMARY_HARD_LIMIT = 300        # 全写入口统一硬限: 超出后全文外溢到 work/notes/<id>.md 并截断
 KW_SOFT_LIMIT = 8               # 单节点关键词软上限(4~6 最佳, 超出 8 提醒用 --set-kw 精简)
 DUP_WARN_JACCARD = 0.45         # add 时与现有节点词袋重合达此值即软预警
 WIDE_BRANCH_LIMIT = 12          # 单个父节点直接子节点数达到即提示整理
@@ -1696,6 +1697,30 @@ def cmd_query(a):
     return 0
 
 
+def spill_summary(root, nid, n, old, heading="旧摘要"):
+    """把超长/旧摘要追加到 work/notes/<id>.md 并挂为 ref(正文兜底仍可搜到), 返回相对路径。"""
+    rel = "work/notes/%s.md" % nid
+    full = os.path.join(paths(root)["work"], "notes", nid + ".md")
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with io.open(full, "a", encoding="utf-8", newline="\n") as f:
+        f.write("## %s %s %s\n\n%s\n\n" % (today_str(), n.get("title", ""), heading, old))
+    refs = n.setdefault("refs", [])
+    if rel not in refs:
+        refs.append(rel)
+    return rel
+
+
+def enforce_summary_hard_limit(root, nid, n, heading="全文"):
+    """摘要超过 SUMMARY_HARD_LIMIT 时将全文外溢到 work/notes/<id>.md 并截断，返回 (spilled, orig_len, rel)。"""
+    text = n.get("summary") or ""
+    orig_len = len(text)
+    if orig_len <= SUMMARY_HARD_LIMIT:
+        return False, orig_len, ""
+    rel = spill_summary(root, nid, n, text, heading=heading)
+    n["summary"] = text[: SUMMARY_HARD_LIMIT - 1].rstrip() + "…"
+    return True, orig_len, rel
+
+
 def cmd_add(a):
     with tree_lock(a.root):
         return _cmd_add_locked(a)
@@ -1780,6 +1805,7 @@ def _cmd_add_locked(a):
         if best_j >= DUP_WARN_JACCARD and best_id:
             sim_warn = (best_id, nodes[best_id]["title"][:24], best_j)
 
+    spilled, orig_sum_len, spill_rel = enforce_summary_hard_limit(a.root, nid, node)
     nodes[nid] = node
     auto_links = auto_associate(data, nid)
     save_tree(data, a.root, rebuild_md=True)
@@ -1796,10 +1822,19 @@ def _cmd_add_locked(a):
         print(tr(lg,
                  "⚠ 关键词偏多(%d个 > %d): 建议控制在 4~8 个核心词，避免泛匹配污染检索",
                  "⚠ Too many keywords (%d > %d): keep 4-8 core terms to avoid noisy recall") % (len(kws), KW_SOFT_LIMIT))
-    if len(summary) > SUMMARY_SOFT_LIMIT:
+    if spilled:
         print(tr(lg,
-                 "⚠ 摘要偏长(%d字 > %d): 记忆树只存摘要，正文请放文件用 --ref 指向",
-                 "⚠ Summary long (%d chars > %d): store full text in a file and link via --ref") % (len(summary), SUMMARY_SOFT_LIMIT))
+                 "⚠ 摘要超 %d 字硬限(%d字): 全文已移入 %s，摘要已截断；建议用 `tree.py update %s --summary \"40~140字结论\"` 精简",
+                 "⚠ Summary exceeded %d-char hard limit (%d chars): full text saved to %s and summary truncated; tighten via `tree.py update %s --summary \"40-140 char takeaway\"`") % (
+            SUMMARY_HARD_LIMIT, orig_sum_len, spill_rel, nid))
+    elif orig_sum_len > SUMMARY_SOFT_LIMIT:
+        print(tr(lg,
+                 "⚠ 摘要偏长(%d字 > %d): 建议 40~140 字(140 字内召回零截断)，正文请放文件用 --ref 指向",
+                 "⚠ Summary long (%d chars > %d): aim for 40-140 chars (zero recall truncation); store full text in a file and link via --ref") % (orig_sum_len, SUMMARY_SOFT_LIMIT))
+    elif 0 < orig_sum_len < SUMMARY_SHORT_LIMIT:
+        print(tr(lg,
+                 "⚠ 摘要偏短(%d字 < %d): 建议写明具体结论/根因/口径，避免仅留目录标题",
+                 "⚠ Summary short (%d chars < %d): include the concrete takeaway/root cause/rule, not just a bare label") % (orig_sum_len, SUMMARY_SHORT_LIMIT))
     if a.status == "done" and not refs:
         print(tr(lg,
                  "⚠ 已完成节点未挂 --ref 链接（若有对应文件或URL，建议用 `tree.py update %s --add-ref ...` 补上）",
@@ -1885,6 +1920,9 @@ def _cmd_update_locked(a):
         n["score"] = max(3, int(n.get("score", 0)))
     if a.unpin:
         n["pin"] = False
+    spilled, orig_sum_len, spill_rel = (False, len(n.get("summary", "")), "")
+    if a.summary:
+        spilled, orig_sum_len, spill_rel = enforce_summary_hard_limit(a.root, target_id, n)
     n["updated"] = today_str()
     n["last_round"] = int(data.get("round", 0))
     save_tree(data, a.root, rebuild_md=True)
@@ -1897,10 +1935,19 @@ def _cmd_update_locked(a):
         print(tr(lg,
                  "⚠ 关键词偏多(%d个 > %d): 建议用 `--set-kw` 精简为 4~8 个核心词，避免泛匹配污染检索",
                  "⚠ Too many keywords (%d > %d): trim to 4-8 core terms with `--set-kw`") % (len(n["keywords"]), KW_SOFT_LIMIT))
-    if len(n.get("summary", "")) > SUMMARY_SOFT_LIMIT:
+    if spilled:
         print(tr(lg,
-                 "⚠ 摘要偏长(%d字 > %d): 记忆树只存摘要，正文请放文件用 --add-ref 指向",
-                 "⚠ Summary long (%d chars > %d): store details in a file and link via --add-ref") % (len(n.get("summary", "")), SUMMARY_SOFT_LIMIT))
+                 "⚠ 摘要超 %d 字硬限(%d字): 全文已移入 %s，摘要已截断；建议用 `tree.py update %s --summary \"40~140字结论\"` 精简",
+                 "⚠ Summary exceeded %d-char hard limit (%d chars): full text saved to %s and summary truncated; tighten via `tree.py update %s --summary \"40-140 char takeaway\"`") % (
+            SUMMARY_HARD_LIMIT, orig_sum_len, spill_rel, target_id))
+    elif orig_sum_len > SUMMARY_SOFT_LIMIT:
+        print(tr(lg,
+                 "⚠ 摘要偏长(%d字 > %d): 建议 40~140 字(140 字内召回零截断)，正文请放文件用 --add-ref 指向",
+                 "⚠ Summary long (%d chars > %d): aim for 40-140 chars (zero recall truncation); store details in a file and link via --add-ref") % (orig_sum_len, SUMMARY_SOFT_LIMIT))
+    elif a.summary and 0 < orig_sum_len < SUMMARY_SHORT_LIMIT:
+        print(tr(lg,
+                 "⚠ 摘要偏短(%d字 < %d): 建议写明具体结论/根因/口径，避免仅留目录标题",
+                 "⚠ Summary short (%d chars < %d): include the concrete takeaway/root cause/rule, not just a bare label") % (orig_sum_len, SUMMARY_SHORT_LIMIT))
     return 0
 
 
@@ -2177,6 +2224,33 @@ def self_check():
                 set_kw="AI,状态机", add_kw="", add_ref=[], add_link=[], expires=None, pin=False, unpin=False
             ))
         chk(load_tree(tmp)["nodes"]["n-0001"]["keywords"] == ["AI", "状态机"], "set-kw 精简")
+        # add/update 300 字硬限外溢 + 偏短软提醒
+        buf_hl = io.StringIO()
+        with contextlib.redirect_stdout(buf_hl):
+            cmd_add(argparse.Namespace(
+                root=tmp, parent="auto", title="超长直写测试", kw="超长",
+                summary="测" * 340, ref=[], link=[], status="done", origin="self", pin=False, expires=""
+            ))
+        d_hl = load_tree(tmp)
+        nid_hl = [k for k, v in d_hl["nodes"].items() if v.get("title") == "超长直写测试"][0]
+        chk(len(d_hl["nodes"][nid_hl]["summary"]) <= SUMMARY_HARD_LIMIT
+            and ("work/notes/%s.md" % nid_hl) in d_hl["nodes"][nid_hl]["refs"]
+            and "硬限" in buf_hl.getvalue(), "tree add 超300字硬限外溢")
+        buf_hu = io.StringIO()
+        with contextlib.redirect_stdout(buf_hu):
+            cmd_update(argparse.Namespace(
+                root=tmp, id=nid_hl, title="", summary="改" * 330, status="", origin="",
+                set_kw=None, add_kw="", add_ref=[], add_link=[], expires=None, pin=False, unpin=False
+            ))
+        chk(len(load_tree(tmp)["nodes"][nid_hl]["summary"]) <= SUMMARY_HARD_LIMIT
+            and "硬限" in buf_hu.getvalue(), "tree update 超300字硬限外溢")
+        buf_sh = io.StringIO()
+        with contextlib.redirect_stdout(buf_sh):
+            cmd_update(argparse.Namespace(
+                root=tmp, id=nid_hl, title="", summary="简短标题", status="", origin="",
+                set_kw=None, add_kw="", add_ref=[], add_link=[], expires=None, pin=False, unpin=False
+            ))
+        chk("摘要偏短" in buf_sh.getvalue(), "tree update 偏短软提醒")
 
         print("[tree.py self-check]", "OK" if ok else "FAIL: " + ", ".join(fails))
         return 0 if ok else 1
